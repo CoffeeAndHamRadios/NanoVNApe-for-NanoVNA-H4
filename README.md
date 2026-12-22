@@ -1,6 +1,9 @@
 # NanoVNApe for NanoVNA H4
 USE AT YOUR OWN RISK & MAKE SURE YOU INSTALL THE CORRECT VERSION
 
+<img width="475" height="311" alt="image" src="https://github.com/user-attachments/assets/f4d5be55-62a2-4ac9-af8f-4e14df4feae9" />
+
+
 # NanoVNApe for NanoVNA H4
 
 NanoVNApe is a touch-friendly, task-based interface for the NanoVNA-H4. It is added on top of DiSlord's NanoVNA-D firmware (1.2.52), so all of the stock firmware is still there in Expert mode.
