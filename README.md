@@ -26,12 +26,12 @@ Instead of menus, traces and formats, the H4 starts on a home screen with one ti
 
 | File | What it's for |
 |---|---|
-| `NanoVNApe for NanoVNA H4 V0.7.bin` | The firmware. Flash this to your H4. |
-| `NanoVNApe for NanoVNA H4 V0.7 README.md` | The full manual: flashing, every screen, settings, building, known limits and a hardware test checklist. |
+| `NanoVNApe for NanoVNA H4 V0.X.bin` | The firmware. Flash this to your H4. |
+| `NanoVNApe for NanoVNA H4 V0.X README.md` | The full manual: flashing, every screen, settings, building, known limits and a hardware test checklist. |
 | `NanoVNApe for NanoVNA H4 Release Notes.md` | What changed in each version, with file checksums. |
-| `NanoVNApe Companion for NanoVNA H and H4 V0.7.html` | NanoVNApe Companion: shows the H4's screen live on a computer over USB. Click to tap the screen, save screenshots, and save S1P or S2P files. Open it from your disk in Chrome or Edge; nothing to install. Also works with the NanoVNA-H build. |
-| `NanoVNApe for NanoVNA H4 V0.7.patch` | The source code, as a patch to NanoVNA-D. Only needed to build the firmware yourself. |
-| `NanoVNApe for NanoVNA H4 V0.7.zip` | All of the above in one download. |
+| `NanoVNApe Companion for NanoVNA H and H4 V0.X.html` | NanoVNApe Companion: shows the H4's screen live on a computer over USB. Click to tap the screen, save screenshots, and save S1P or S2P files. Open it from your disk in Chrome or Edge; nothing to install. Also works with the NanoVNA-H build. |
+| `NanoVNApe for NanoVNA H4 V0.X.patch` | The source code, as a patch to NanoVNA-D. Only needed to build the firmware yourself. |
+| `NanoVNApe for NanoVNA H4 V0.X.zip` | All of the above in one download. |
 
 ## Flashing
 
