@@ -1,0 +1,3830 @@
+diff --git a/data_storage.c b/data_storage.c
+index 32b45eb..a556b46 100644
+--- a/data_storage.c
++++ b/data_storage.c
+@@ -52,6 +52,9 @@ int config_save(void) {
+ 
+   // write to flash
+   flash_program_half_word_buffer((uint16_t*)SAVE_CONFIG_ADDR, (uint16_t*)&config, sizeof(config_t));
++#ifdef __SIMPLE_UI__
++  sui_config_saved();   // NanoVNApe: the erase above also cleared its settings at the end of this page
++#endif
+   return 0;
+ }
+ 
+diff --git a/main.c b/main.c
+index 598cb05..ffbeadd 100644
+--- a/main.c
++++ b/main.c
+@@ -141,7 +141,11 @@ const char *info_about[]={
+   "IF:"define_to_STR(FREQUENCY_IF_K)"k, "\
+   "ADC:"define_to_STR(AUDIO_ADC_FREQ_K1)"k, "\
+   "Lcd:"define_to_STR(LCD_WIDTH)"x"define_to_STR(LCD_HEIGHT)\
+-  "]",  "Build Time: " __DATE__ " - " __TIME__,
++  "]",
++#ifdef __SIMPLE_UI__
++  "NanoVNApe V" NANOVNAPE_VERSION " by TheSmokinApe",
++#endif
++  "Build Time: " __DATE__ " - " __TIME__,
+ //  "Kernel: " CH_KERNEL_VERSION,
+ //  "Compiler: " PORT_COMPILER_NAME,
+   "Architecture: " PORT_ARCHITECTURE_NAME " Core Variant: " PORT_CORE_VARIANT_NAME,
+@@ -235,6 +239,10 @@ static THD_FUNCTION(Thread1, arg)
+  * UI (menu, touch, buttons) and plot initialize
+  */
+   ui_init();
++#ifdef __SIMPLE_UI__
++  // Start in NanoVNApe screens (the Expert tile and the NANOVNAPE menu item switch between them)
++  ui_enter_simple();
++#endif
+   //Initialize graph plotting
+   plot_init();
+   while (1) {
+diff --git a/nanovna.h b/nanovna.h
+index 9e025c7..2795670 100644
+--- a/nanovna.h
++++ b/nanovna.h
+@@ -84,6 +84,23 @@
+ #endif
+ // Add measure module option (allow made some measure calculations on data)
+ #define __VNA_MEASURE_MODULE__
++// NanoVNApe (Simple mode UI): guided screens on top of NanoVNA-D (H4 only, 480x320)
++#define __SIMPLE_UI__
++#if defined(NANOVNA_F303)
++#define NANOVNAPE_VERSION "0.7"
++#else
++// NanoVNApe for NanoVNA H: no room for both, so NanoVNApe replaces the stock menus and
++// trace display, and these stock features go to make space (about 96 KB of code fits)
++#define NANOVNAPE_VERSION "0.1"
++#define __NO_EXPERT__
++#undef __VNA_MEASURE_MODULE__   // the MEASURE menu (NanoVNApe has its own measurements)
++#undef __USE_SMOOTH__
++#undef __USE_SERIAL_CONSOLE__
++#undef __USE_GRID_VALUES__
++#undef __FLIP_DISPLAY__
++#undef __CAPTURE_RLE8__         // plain "capture" still works (NanoVNApe Companion)
++#undef __USE_SD_CARD__          // no S1P or S2P saving on the H; save from a PC over USB
++#endif
+ // Add Z normalization feature
+ //#define __VNA_Z_RENORMALIZATION__
+ 
+@@ -1404,6 +1421,11 @@ void clear_all_config_prop_data(void);
+ //#define UI_USE_LEVELER_SEARCH_MODE
+ 
+ void ui_init(void);
++#ifdef __SIMPLE_UI__
++void ui_enter_simple(void);
++void ui_simple_sweep_done(void);
++void sui_config_saved(void);
++#endif
+ void ui_process(void);
+ 
+ void handle_touch_interrupt(void);
+diff --git a/plot.c b/plot.c
+index c01932c..404d725 100644
+--- a/plot.c
++++ b/plot.c
+@@ -1725,9 +1725,19 @@ void draw_all(void) {
+ #ifdef __USE_BACKUP__
+   if (redraw_request & REDRAW_BACKUP)
+     update_backup_data();
++#endif
++#ifdef __NO_EXPERT__
++  // NanoVNApe owns the whole screen on this build: no stock traces, cells or status
++  if (redraw_request & REDRAW_PLOT) ui_simple_sweep_done();
++  redraw_request = 0; return;
+ #endif
+   if (redraw_request & REDRAW_PLOT) plot_into_index();
+-  if (area_width == 0) {redraw_request = 0; return;}
++  if (area_width == 0) {
++#ifdef __SIMPLE_UI__
++    if (redraw_request & REDRAW_PLOT) ui_simple_sweep_done();   // Simple mode owns the screen
++#endif
++    redraw_request = 0; return;
++  }
+   if (redraw_request & REDRAW_CLRSCR) {
+     lcd_set_background(LCD_BG_COLOR);
+     lcd_clear_screen();
+diff --git a/simple_ui.c b/simple_ui.c
+new file mode 100644
+index 0000000..0eefdda
+--- /dev/null
++++ b/simple_ui.c
+@@ -0,0 +1,3348 @@
++/*
++ * NanoVNApe V0.6 (Simple mode UI for the NanoVNA-H4)
++ *   checkpoint 1: home screen, band presets
++ *   checkpoint 2: guided calibration wizard, missing-calibration warning
++ *   checkpoint 3: antenna results screen (SWR and Smith views)
++ *   checkpoint 4: cable loss and length
++ *   checkpoint 5: fault location (TDR)
++ *   checkpoint 6: insertion loss and R + jX views
++ *   checkpoint 7: saved calibrations (load, save, rename, delete)
++ *   V0.2: All HF sweep with per-band lowest SWR
++ *   V0.3: Smith view from the All HF screen
++ *   V0.4: Settings screen (synthesizer chip, coax type, start screen), kept across power cycles
++ *   V0.5: S11 phase view on the R + jX screen (Phase button), 0 / 180 marker jump
++ *   V0.5.1: every drawing call reaches the USB screen mirror (NanoVNApe Companion)
++ *   V0.5.2: Custom asks for START and STOP under Calibrate and Antenna too
++ *   V0.5.3: movable marker on the Antenna screen; All HF hint text removed
++ *   V0.5.4: SWR at the marker back to the normal tile size
++ *   V0.6: Light theme (Settings > Theme), saved with the other settings
++ * Based on NanoVNA-D by Dmitry (DiSlord) and TAKAHASHI Tomohiro (TTRFTECH)
++ *
++ * This is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 3, or (at your option)
++ * any later version.
++ *
++ * Modified 2026-12-11: new file, included from ui.c (needs its static functions).
++ */
++
++#ifdef __SIMPLE_UI__
++
++// Colours: one row per theme (Settings > Theme). Screens draw from sui_pal, the active row.
++enum { C_BG, C_PANEL, C_BORDER, C_TEXT, C_MUTED, C_DIM, C_ACCENT, C_ACC_BG, C_GREEN, C_GRN_BG, C_CYAN, C_RED, C_RED_BG, C_COUNT };
++#define SUI_DARK_PAL \
++  RGB565( 11, 15, 20), RGB565( 21, 27, 35), RGB565( 38, 48, 64), RGB565(232,237,242), RGB565(169,180,194), \
++  RGB565( 90,100,112), RGB565(245,165, 36), RGB565( 42, 32, 16), RGB565(126,224,161), RGB565( 18, 48, 31), \
++  RGB565( 92,200,232), RGB565(255,138,101), RGB565( 58, 26, 16)
++#define SUI_LIGHT_PAL \
++  RGB565(232,236,241), RGB565(255,255,255), RGB565(176,186,200), RGB565( 17, 24, 39), RGB565( 75, 85, 99), \
++  RGB565(150,160,174), RGB565(196,108,  0), RGB565(255,236,204), RGB565( 21,128, 61), RGB565(220,245,228), \
++  RGB565(  0,116,170), RGB565(200, 48, 24), RGB565(254,226,218)
++static const pixel_t sui_themes[2][C_COUNT] = {{SUI_DARK_PAL}, {SUI_LIGHT_PAL}};
++static pixel_t sui_pal[C_COUNT] = {SUI_DARK_PAL};
++static uint8_t sui_theme;        // 0 dark, 1 light
++static void sui_apply_theme(void) { memcpy(sui_pal, sui_themes[sui_theme ? 1 : 0], sizeof sui_pal); }
++
++#define SUI_BG       sui_pal[C_BG]
++#define SUI_PANEL    sui_pal[C_PANEL]
++#define SUI_BORDER   sui_pal[C_BORDER]
++#define SUI_TEXT     sui_pal[C_TEXT]
++#define SUI_MUTED    sui_pal[C_MUTED]
++#define SUI_DIM      sui_pal[C_DIM]
++#define SUI_ACCENT   sui_pal[C_ACCENT]
++#define SUI_ACC_BG   sui_pal[C_ACC_BG]
++#define SUI_GREEN    sui_pal[C_GREEN]
++#define SUI_GRN_BG   sui_pal[C_GRN_BG]
++#define SUI_CYAN     sui_pal[C_CYAN]
++#define SUI_RED      sui_pal[C_RED]
++#define SUI_RED_BG   sui_pal[C_RED_BG]
++
++// Layout: SUI_H is the NanoVNA-H (320 x 240, 6 x 10 font). Same pixel size as the H4,
++// so touch targets keep their size and screens hold less.
++#if LCD_WIDTH == 320
++#define SUI_H 1
++#define SUI_STATUS_H 18
++#define SUI_TOP      56          // first line below the header
++#define SUI_T(h4, h) h           // pick the H4 or the H value (labels, insets)
++#else
++#define SUI_STATUS_H 24
++#define SUI_TOP      84
++#define SUI_T(h4, h) h4
++#endif
++#define SUI_FH       FONT_GET_HEIGHT
++
++enum { SUI_HOME = 0, SUI_BANDS, SUI_WARN, SUI_CAL, SUI_SAVE, SUI_RESULT, SUI_SMITH, SUI_COAX, SUI_CABLE, SUI_CWARN, SUI_FAULT, SUI_IL, SUI_RX, SUI_SLOTS, SUI_SLOT, SUI_CONFIRM, SUI_HF, SUI_SETTINGS };
++static uint8_t sui_screen = SUI_HOME;
++static int8_t  sui_focus  = -1;          // lever focus, -1 = none shown
++enum { P_ANT = 0, P_CAL, P_IL, P_RX };
++static uint8_t sui_purpose;              // what the band grid picks a band for
++static uint8_t sui_cal_for;              // what the wizard calibrates for (decides THRU and where it goes after)
++#define sui_for_cal (sui_purpose == P_CAL)
++static int8_t  sui_band   = -1;          // band being measured or calibrated, -1 = custom range
++static freq_t  sui_cust_lo, sui_cust_hi;  // custom range from the START / STOP keypad (0 = not set yet)
++#define SUI_BAND_CABLE  (-2)             // sui_band value for the cable test range
++#define SUI_BAND_HF     (-3)             // sui_band value for the All HF sweep
++#define SUI_HF_POINTS   (SWEEP_POINTS_MAX < 401 ? SWEEP_POINTS_MAX : 401)   // All HF points; the H has 101 at most
++static uint8_t sui_step;                 // calibration step 0..3
++static uint8_t sui_done_mask;            // steps measured (bit per step)
++static uint16_t sui_prev_slot;           // slot loaded before the wizard, restored on cancel
++static int8_t  sui_slot;                 // save slot chosen on the save screen
++
++typedef struct { int16_t x, y, w, h; } sui_rect_t;
++
++static void sui_goto(uint8_t screen);
++static void sui_hf_sweep(void);
++static void sui_hf_start(bool with_cal);
++
++//------------------------------------------------------------------------------
++// Drawing helpers
++//------------------------------------------------------------------------------
++static void sui_fill(int x, int y, int w, int h, pixel_t c) {
++  background_color = c;
++  lcd_fill(x, y, w, h);
++}
++
++static void sui_frame(const sui_rect_t *r, pixel_t fill, pixel_t border, int bw) {
++  sui_fill(r->x, r->y, r->w, r->h, border);
++  sui_fill(r->x + bw, r->y + bw, r->w - 2*bw, r->h - 2*bw, fill);
++}
++
++static int sui_text_width(const char *s, int size) {
++  int w = 0;
++  while (*s) { uint8_t ch = *s++; w += FONT_GET_WIDTH(ch) * size; }
++  return w;
++}
++
++static void sui_text(int x, int y, const char *s, pixel_t fg, pixel_t bg, int size) {
++  foreground_color = fg;
++  background_color = bg;
++  lcd_set_font(FONT_NORMAL);
++  if (size == 1) lcd_drawstring(x, y, s);
++  else           lcd_drawstring_size(s, x, y, size);
++}
++
++// 2 px line drawn as small fills, not lcd_line: lcd_fill is sent to the remote desktop
++// (USB screen mirror, NanoVNApe Companion) and lcd_line is not
++static void sui_thick_line(int x0, int y0, int x1, int y1, pixel_t c) {
++  if (x0 == x1 || y0 == y1) {      // straight: one fill
++    sui_fill(x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1, (x0 < x1 ? x1 - x0 : x0 - x1) + 2, (y0 < y1 ? y1 - y0 : y0 - y1) + 2, c);
++    return;
++  }
++  int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
++  int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1, e = dx + dy;
++  for (;;) {
++    sui_fill(x0, y0, 2, 2, c);
++    if (x0 == x1 && y0 == y1) break;
++    int e2 = 2 * e;
++    if (e2 >= dy) { e += dy; x0 += sx; }
++    if (e2 <= dx) { e += dx; y0 += sy; }
++  }
++}
++
++// Solid triangle pointing left (dir -1) or right (dir 1): marker step buttons, so they
++// don't look like the back chevron
++static void sui_triangle(int cx, int cy, int dir, pixel_t c) {
++  for (int k = 0; k <= 9; k++) {           // column k from the flat side: height shrinks toward the tip
++    int h = 9 - k, x = dir > 0 ? cx - 4 + k : cx + 4 - k;
++    sui_fill(x, cy - h, 1, 2 * h + 1, c);
++  }
++}
++
++static bool sui_hit(const sui_rect_t *r, int x, int y) {
++  return x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
++}
++
++// Button with centred label: large font when it fits, else normal
++static void sui_button(const sui_rect_t *r, const char *label, bool primary, bool pressed, bool focused) {
++  if (r->w == 0) return;                 // button not on this build
++  pixel_t fill = primary ? (pressed ? SUI_ACC_BG : SUI_ACCENT) : (pressed ? SUI_BORDER : SUI_PANEL);
++  pixel_t fg   = primary ? (pressed ? SUI_ACCENT : SUI_BG) : SUI_TEXT;
++  pixel_t edge = focused ? (primary ? SUI_TEXT : SUI_ACCENT) : (primary ? fill : SUI_BORDER);
++  sui_frame(r, fill, edge, focused ? 2 : 1);
++  int size = sui_text_width(label, 2) <= r->w - 16 ? 2 : 1;
++  int th = FONT_GET_HEIGHT * size;
++  sui_text(r->x + (r->w - sui_text_width(label, size)) / 2, r->y + (r->h - th) / 2, label, fg, fill, size);
++}
++
++static void sui_freq_range(char *buf, int len, freq_t f0, freq_t f1) {
++  uint32_t a = f0 / 1000, b = f1 / 1000;  // kHz
++  plot_printf(buf, len, "%d.%03d-%d.%03d MHz", (int)(a/1000), (int)(a%1000), (int)(b/1000), (int)(b%1000));
++}
++
++//------------------------------------------------------------------------------
++// Status bar: calibration state, sweep span, battery
++//------------------------------------------------------------------------------
++static void sui_draw_status(void) {
++  sui_fill(0, 0, LCD_WIDTH, SUI_STATUS_H, SUI_PANEL);
++  sui_fill(0, SUI_STATUS_H - 1, LCD_WIDTH, 1, SUI_BORDER);
++  char buf[32];
++  bool cal = (cal_status & CALSTAT_APPLY) != 0;
++  pixel_t dot = cal ? ((cal_status & CALSTAT_INTERPOLATED) ? SUI_ACCENT : SUI_GREEN) : SUI_RED;
++#ifdef SUI_H
++  sui_fill(6, 6, 6, 6, dot);
++  const int ty = 4, tx = 16, rm = 4;
++#else
++  sui_fill(10, 8, 8, 8, dot);
++  const int ty = 7, tx = 24, rm = 10;
++#endif
++  if (sui_screen == SUI_CAL)
++    plot_printf(buf, sizeof buf, "CAL in progress");
++  else if (!cal)
++    plot_printf(buf, sizeof buf, "NO CAL");
++  else if (lastsaveid != NO_SAVE_SLOT)
++    plot_printf(buf, sizeof buf, "CAL slot %d", lastsaveid);
++  else
++    plot_printf(buf, sizeof buf, "CAL not saved");
++  sui_text(tx, ty, buf, (cal || sui_screen == SUI_CAL) ? SUI_TEXT : SUI_RED, SUI_PANEL, 1);
++
++  sui_freq_range(buf, sizeof buf, get_sweep_frequency(ST_START), get_sweep_frequency(ST_STOP));
++  sui_text((LCD_WIDTH - sui_text_width(buf, 1)) / 2 + (LCD_WIDTH == 320 ? 8 : 0), ty, buf, SUI_MUTED, SUI_PANEL, 1);
++
++  int vbat = adc_vbat_read();
++  if (vbat > 0) {
++    plot_printf(buf, sizeof buf, LCD_WIDTH == 320 ? "%d.%02dV" : "%d.%02d V", vbat / 1000, (vbat % 1000) / 10);
++    sui_text(LCD_WIDTH - rm - sui_text_width(buf, 1), ty, buf, SUI_MUTED, SUI_PANEL, 1);
++  }
++}
++
++#ifdef SUI_H
++static const sui_rect_t sui_back_rect = {4, 22, 40, 30};
++#else
++static const sui_rect_t sui_back_rect = {10, 32, 44, 44};
++#endif
++
++static void sui_draw_back(bool pressed, bool cross) {
++  bool focused = (sui_focus == 0);   // back/cancel is always item 0 on sub screens
++  pixel_t fill = pressed ? SUI_BORDER : SUI_PANEL;
++  sui_frame(&sui_back_rect, fill, focused ? SUI_ACCENT : SUI_BORDER, focused ? 2 : 1);
++  int x = sui_back_rect.x, y = sui_back_rect.y;
++#ifdef SUI_H
++  x -= 2; y -= 7;                    // centre the 44 x 44 glyph on the 40 x 30 button
++#endif
++  if (cross) {
++    sui_thick_line(x + 15, y + 15, x + 28, y + 28, SUI_TEXT);
++    sui_thick_line(x + 28, y + 15, x + 15, y + 28, SUI_TEXT);
++  } else {
++    sui_thick_line(x + 26, y + 12, x + 17, y + 22, SUI_TEXT);
++    sui_thick_line(x + 17, y + 22, x + 26, y + 32, SUI_TEXT);
++  }
++}
++
++static void sui_draw_header(const char *title, const char *right, bool cross) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_draw_back(false, cross);
++#ifdef SUI_H
++  sui_text(52, 27, title, SUI_TEXT, SUI_BG, 2);
++  if (right)
++    sui_text(LCD_WIDTH - 4 - sui_text_width(right, 1), 33, right, SUI_MUTED, SUI_BG, 1);
++#else
++  sui_text(66, 43, title, SUI_TEXT, SUI_BG, 2);
++  if (right)
++    sui_text(LCD_WIDTH - 10 - sui_text_width(right, 1), 49, right, SUI_MUTED, SUI_BG, 1);
++#endif
++}
++
++//------------------------------------------------------------------------------
++// Home screen: four tiles
++//------------------------------------------------------------------------------
++enum { TILE_ANTENNA = 0, TILE_CABLE, TILE_CAL, TILE_IL, TILE_RX, TILE_EXPERT, TILE_SETTINGS, TILE_COUNT };
++
++#ifdef SUI_H
++static const sui_rect_t home_tiles[TILE_COUNT] = {   // two columns; no Expert on the H
++  {  6,  23, 151, 68}, {163,  23, 151, 68},
++  {  6,  95, 151, 68}, {163,  95, 151, 68},
++  {  6, 167, 151, 68}, {  0,   0,   0,  0}, {163, 167, 151, 68},
++};
++#else
++static const sui_rect_t home_tiles[TILE_COUNT] = {
++  { 10,  34, 146, 133}, {162,  34, 146, 133}, {314,  34, 156, 133},
++  { 10, 177, 146, 133}, {162, 177, 146, 133}, {314, 177, 156,  63},
++  {314, 247, 156,  63},                       // Expert and Settings share the last tile
++};
++#endif
++static const char *const home_title[TILE_COUNT] = {"Antenna", "Cable", "Calibrate", "Ins. loss", "R + jX", "Expert", "Settings"};
++#ifdef SUI_H
++static const char *const home_sub[TILE_COUNT]   = {"SWR, bandwidth", "Length, loss, faults", "Step by step", "Through a device", "Impedance, phase", "", "Chip, coax, tools"};
++#else
++static const char *const home_sub[TILE_COUNT]   = {"SWR, bandwidth", "Loss, length, faults", "Step by step", "Through a device", "Impedance vs freq", "Full menus", "Chip, coax, start"};
++#endif
++
++static void sui_draw_icon(int t, int x, int y) {
++  switch (t) {
++    case TILE_ANTENNA:
++      sui_thick_line(x + 14, y + 8, x + 14, y + 30, SUI_ACCENT);
++      sui_thick_line(x + 4,  y + 2, x + 14, y + 12, SUI_ACCENT);
++      sui_thick_line(x + 24, y + 2, x + 14, y + 12, SUI_ACCENT);
++      break;
++    case TILE_CABLE:
++      sui_thick_line(x,      y + 16, x + 8,  y + 16, SUI_CYAN);
++      sui_thick_line(x + 20, y + 16, x + 28, y + 16, SUI_CYAN);
++      sui_fill(x + 8, y + 10, 12, 2, SUI_CYAN); sui_fill(x + 8, y + 22, 12, 2, SUI_CYAN);
++      sui_fill(x + 8, y + 10, 2, 14, SUI_CYAN); sui_fill(x + 18, y + 10, 2, 14, SUI_CYAN);
++      break;
++    case TILE_CAL:
++      sui_thick_line(x + 2,  y + 16, x + 10, y + 24, SUI_GREEN);
++      sui_thick_line(x + 10, y + 24, x + 26, y + 6,  SUI_GREEN);
++      break;
++    case TILE_IL:        // signal through a box, smaller on the way out
++      sui_thick_line(x, y + 16, x + 7, y + 16, SUI_CYAN);
++      sui_fill(x + 7, y + 8, 14, 2, SUI_CYAN); sui_fill(x + 7, y + 24, 14, 2, SUI_CYAN);
++      sui_fill(x + 7, y + 8, 2, 18, SUI_CYAN); sui_fill(x + 19, y + 8, 2, 18, SUI_CYAN);
++      sui_thick_line(x + 21, y + 16, x + 28, y + 16, SUI_CYAN);
++      sui_thick_line(x + 24, y + 13, x + 28, y + 16, SUI_CYAN); sui_thick_line(x + 24, y + 19, x + 28, y + 16, SUI_CYAN);
++      break;
++    case TILE_SETTINGS:  // three sliders
++      sui_fill(x + 2, y + 5,  22, 2, SUI_MUTED); sui_fill(x + 14, y + 2,  4, 8, SUI_MUTED);
++      sui_fill(x + 2, y + 13, 22, 2, SUI_MUTED); sui_fill(x + 5,  y + 10, 4, 8, SUI_MUTED);
++      sui_fill(x + 2, y + 21, 22, 2, SUI_MUTED); sui_fill(x + 18, y + 18, 4, 8, SUI_MUTED);
++      break;
++    case TILE_RX:        // two curves: R and X
++      sui_thick_line(x, y + 22, x + 14, y + 10, SUI_ACCENT); sui_thick_line(x + 14, y + 10, x + 28, y + 22, SUI_ACCENT);
++      sui_thick_line(x, y + 28, x + 28, y + 4, SUI_CYAN);
++      break;
++    default:
++      sui_fill(x + 2, y + 6,  24, 3, SUI_MUTED);
++      sui_fill(x + 2, y + 14, 24, 3, SUI_MUTED);
++      sui_fill(x + 2, y + 22, 24, 3, SUI_MUTED);
++      break;
++  }
++}
++
++static void sui_draw_tile(int t, bool pressed) {
++  const sui_rect_t *r = &home_tiles[t];
++  if (r->w == 0) return;                 // no such tile on this display
++  bool disabled = false;
++  bool focused  = (t == sui_focus);
++  pixel_t fill  = pressed ? SUI_BORDER : (t == TILE_EXPERT ? SUI_BG : SUI_PANEL);
++  sui_frame(r, fill, focused ? SUI_ACCENT : SUI_BORDER, focused ? 2 : 1);
++#ifdef SUI_H
++  sui_draw_icon(t, r->x + 4, r->y + 6);  // icon top left, title beside it, subtitle under
++  sui_text(r->x + 40, r->y + 11, home_title[t], SUI_TEXT, fill, 2);
++  sui_text(r->x + 8, r->y + r->h - 17, home_sub[t], SUI_MUTED, fill, 1);
++  return;
++#endif
++  if (r->h < 100) {                      // half-height tile: icon left, title and subtitle beside it
++    sui_draw_icon(t, r->x + 10, r->y + (r->h - 28) / 2);
++    sui_text(r->x + 42, r->y + 12, home_title[t], SUI_TEXT, fill, 2);
++    sui_text(r->x + 42, r->y + 38, home_sub[t], SUI_MUTED, fill, 1);
++    return;
++  }
++  sui_draw_icon(t, r->x + 14, r->y + 14);
++  sui_text(r->x + 14, r->y + r->h - 58, home_title[t], disabled ? SUI_DIM : SUI_TEXT, fill, 2);
++  sui_text(r->x + 14, r->y + r->h - 26, home_sub[t], disabled ? SUI_DIM : SUI_MUTED, fill, 1);
++}
++
++static void sui_draw_home(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  for (int t = 0; t < TILE_COUNT; t++) sui_draw_tile(t, false);
++}
++
++//------------------------------------------------------------------------------
++// Band presets (Hz). US amateur allocations; 60 m covers the channel block.
++//------------------------------------------------------------------------------
++typedef struct { char name[6]; freq_t lo, hi; } sui_band_t;
++static void sui_measure_band(const sui_band_t *b, bool with_cal);
++static void sui_start_cal(int band);
++static const sui_band_t sui_bands[] = {
++  {"160m",     1800000,    2000000}, {"80m",    3500000,    4000000},
++  {"60m",      5330000,    5405000}, {"40m",    7000000,    7300000},
++  {"30m",     10100000,   10150000}, {"20m",   14000000,   14350000},
++  {"17m",     18068000,   18168000}, {"15m",   21000000,   21450000},
++  {"12m",     24890000,   24990000}, {"10m",   28000000,   29700000},
++  {"6m",      50000000,   54000000}, {"2m",   144000000,  148000000},
++  {"1.25m",  222000000,  225000000}, {"70cm", 420000000,  450000000},
++  {"23cm",  1240000000, 1300000000},
++};
++#define SUI_BAND_COUNT   ((int)ARRAY_COUNT(sui_bands))
++#define SUI_CUSTOM       SUI_BAND_COUNT          // last grid cell
++#ifdef SUI_H
++#define SUI_GRID_Y       90
++#define SUI_GRID_X       4
++#define SUI_CELL_W       75
++#define SUI_CELL_H       35
++#define SUI_GAP          4
++#define SUI_GAP_Y        2
++#define SUI_CELL_SUB     23              // y of the range line in a cell
++#else
++#define SUI_GRID_Y       130             // below the All HF row
++#define SUI_GRID_X       10
++#define SUI_CELL_W       110
++#define SUI_CELL_H       40
++#define SUI_GAP          6
++#define SUI_GAP_Y        6
++#define SUI_CELL_SUB     27
++#endif
++
++// Band grid items: 0 = back, 1..15 = bands, 16 = custom
++static void sui_band_rect(int i, sui_rect_t *r) {
++  r->x = SUI_GRID_X + (i & 3) * (SUI_CELL_W + SUI_GAP);
++  r->y = SUI_GRID_Y + (i >> 2) * (SUI_CELL_H + SUI_GAP_Y);
++  r->w = SUI_CELL_W;
++  r->h = SUI_CELL_H;
++}
++
++// Band sweep: band plus a 1/6-span margin each side
++static void sui_band_sweep(const sui_band_t *b, freq_t *start, freq_t *stop) {
++  freq_t margin = (b->hi - b->lo) / 6;
++  *start = b->lo > FREQUENCY_MIN + margin ? b->lo - margin : FREQUENCY_MIN;
++  *stop  = b->hi + margin;
++}
++
++// Find a saved calibration that covers [lo, hi]. Returns slot, -2 if the
++// current calibration already covers it, -1 if none. Prefers the narrowest span.
++static int sui_find_cal_ex(freq_t lo, freq_t hi, bool thru) {
++  uint16_t need = CALSTAT_APPLY | (thru ? CALSTAT_ET : 0);
++  if ((cal_status & need) == need && cal_frequency0 <= lo && cal_frequency1 >= hi)
++    return -2;
++  int best = -1; freq_t best_span = 0;
++  for (int i = 0; i < SAVEAREA_MAX; i++) {
++    const properties_t *p = get_properties(i);
++    if (p == NULL || (p->_cal_status & need) != need) continue;
++    if (p->_cal_frequency0 > lo || p->_cal_frequency1 < hi) continue;
++    freq_t span = p->_cal_frequency1 - p->_cal_frequency0;
++    if (best < 0 || span < best_span) { best = i; best_span = span; }
++  }
++  return best;
++}
++static int sui_find_cal(freq_t lo, freq_t hi) { return sui_find_cal_ex(lo, hi, false); }
++
++static void sui_draw_band(int i, bool pressed) {
++  sui_rect_t r; sui_band_rect(i, &r);
++  bool focused = (i + 1 == sui_focus);
++  pixel_t fill = pressed ? SUI_BORDER : SUI_PANEL;
++  sui_frame(&r, fill, focused ? SUI_ACCENT : SUI_BORDER, focused ? 2 : 1);
++  char buf[16];
++  if (i == SUI_CUSTOM) {
++    sui_text(r.x + SUI_T(8, 6), r.y + SUI_T(3, 2), "Custom", SUI_TEXT, fill, 2);
++    sui_text(r.x + SUI_T(8, 6), r.y + SUI_CELL_SUB, SUI_T("enter range", "range"), SUI_MUTED, fill, 1);
++    return;
++  }
++  const sui_band_t *b = &sui_bands[i];
++  int x = r.x + (LCD_WIDTH == 320 ? 6 : 8);
++  sui_text(x, r.y + (LCD_WIDTH == 320 ? 2 : 3), b->name, SUI_TEXT, fill, 2);
++  if (sui_find_cal_ex(b->lo, b->hi, sui_purpose == P_IL) != -1) // a calibration exists for this band
++    sui_fill(x + sui_text_width(b->name, 2) + (LCD_WIDTH == 320 ? 4 : 5), r.y + (LCD_WIDTH == 320 ? 9 : 11), 6, 6, SUI_GREEN);
++  uint32_t lo = b->lo / 1000, hi = b->hi / 1000;   // kHz
++  if (hi < 100000)
++    plot_printf(buf, sizeof buf, "%d.%02d-%d.%02d", (int)(lo/1000), (int)(lo%1000/10), (int)(hi/1000), (int)(hi%1000/10));
++  else
++    plot_printf(buf, sizeof buf, "%d-%d", (int)(lo/1000), (int)(hi/1000));
++  sui_text(x, r.y + SUI_CELL_SUB, buf, SUI_MUTED, fill, 1);
++}
++
++#define SUI_HF_ITEM     (SUI_CUSTOM + 2)          // "All HF" row above the band cells
++#define SUI_SAVED_ITEM  (SUI_CUSTOM + 3)          // "Saved" button on the Calibrate grid
++#ifdef SUI_H
++static const sui_rect_t sui_hf_rect = {4, 56, 312, 31};
++#else
++static const sui_rect_t sui_hf_rect = {10, 84, 460, 40};
++#endif
++static void sui_draw_hf_row(bool pressed) {
++  bool foc = sui_focus == SUI_HF_ITEM;
++  pixel_t fill = pressed ? SUI_BORDER : SUI_ACC_BG;
++  sui_frame(&sui_hf_rect, fill, SUI_ACCENT, foc ? 3 : 1);
++  int ty = (sui_hf_rect.h - 2 * SUI_FH) / 2;
++  sui_text(sui_hf_rect.x + SUI_T(12, 10), sui_hf_rect.y + ty, "All HF", SUI_TEXT, fill, 2);
++  if (sui_find_cal_ex(1800000U, 30000000U, sui_purpose == P_IL) != -1)
++    sui_fill(sui_hf_rect.x + SUI_T(18, 16) + sui_text_width("All HF", 2), sui_hf_rect.y + ty + 8, 6, 6, SUI_GREEN);
++  char t[32]; plot_printf(t, sizeof t, "1.80-30.00 MHz, %d points", SUI_HF_POINTS);
++  sui_text(sui_hf_rect.x + sui_hf_rect.w - SUI_T(12, 10) - sui_text_width(t, 1), sui_hf_rect.y + (sui_hf_rect.h - SUI_FH + 1) / 2, t, SUI_MUTED, fill, 1);
++}
++#ifdef SUI_H
++static const sui_rect_t sui_saved_rect = {240, 22, 76, 30};
++#else
++static const sui_rect_t sui_saved_rect = {366, 32, 104, 44};
++#endif
++static void sui_draw_saved_button(bool pressed) {
++  sui_button(&sui_saved_rect, "Saved", false, pressed, sui_focus == SUI_SAVED_ITEM);
++}
++
++static void sui_draw_bands(void) {
++#ifdef SUI_H
++  static const char *const title[] = {"Pick a band", "Calibrate", "Ins. loss", "R + jX"};
++#else
++  static const char *const title[] = {"Pick a band", "Calibrate a band", "Ins. loss: band", "R + jX: band"};
++#endif
++  sui_draw_header(title[sui_purpose], sui_for_cal ? NULL : (LCD_WIDTH == 320 ? "dot = cal" : "MHz, dot = calibrated"), false);
++  if (sui_for_cal) sui_draw_saved_button(false);
++  sui_draw_hf_row(false);
++  for (int i = 0; i <= SUI_CUSTOM; i++) sui_draw_band(i, false);
++}
++
++//------------------------------------------------------------------------------
++// Missing calibration warning: items 0 = back, 1 = measure anyway, 2 = calibrate
++//------------------------------------------------------------------------------
++#ifdef SUI_H
++static const sui_rect_t sui_warn_box  = {  6,  24, 308, 212};
++static const sui_rect_t sui_warn_btn[2] = {{ 14, 184, 178, 44}, {198, 184, 108, 44}};
++#define SUI_WX 16                        // text inside the box
++static const int16_t sui_warn_y[7] = {32, 62, 76, 92, 106, 124, 0};
++#else
++static const sui_rect_t sui_warn_box  = { 30,  56, 420, 200};
++static const sui_rect_t sui_warn_btn[2] = {{ 46, 196, 230, 48}, {286, 196, 148, 48}};
++#define SUI_WX 46
++static const int16_t sui_warn_y[7] = {72, 110, 126, 144, 158, 174, 0};
++#endif
++
++static void sui_draw_warn_buttons(int pressed) {
++  sui_button(&sui_warn_btn[0], sui_purpose == P_IL ? "Back" : "Measure anyway", false, pressed == 1, sui_focus == 1);
++  sui_button(&sui_warn_btn[1], "Calibrate", true, pressed == 2, sui_focus == 2);
++}
++
++static void sui_target_range(freq_t *lo, freq_t *hi);
++
++static void sui_draw_warn(void) {
++  char buf[48];
++  freq_t lo, hi; sui_target_range(&lo, &hi);
++  bool il = sui_purpose == P_IL;
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_frame(&sui_warn_box, SUI_PANEL, SUI_RED, 1);
++  plot_printf(buf, sizeof buf, il ? "%s: no THRU cal" : "%s has no calibration", sui_band >= 0 ? sui_bands[sui_band].name : (sui_band == SUI_BAND_HF ? "All HF" : "Range"));
++  sui_text(SUI_WX, sui_warn_y[0], buf, SUI_TEXT, SUI_PANEL, 2);
++  sui_freq_range(buf, sizeof buf, lo, hi);
++  const char *what = il ? "No saved cal with THRU covers" : "No saved calibration covers";
++  sui_text(SUI_WX, sui_warn_y[1], what, SUI_MUTED, SUI_PANEL, 1);
++  sui_text(SUI_WX, sui_warn_y[2], buf, SUI_TEXT, SUI_PANEL, 1);
++  if (il) {
++    sui_text(SUI_WX, sui_warn_y[3], "Insertion loss needs THRU. Calibrate", SUI_MUTED, SUI_PANEL, 1);
++    sui_text(SUI_WX, sui_warn_y[4], "with a short barrel between CH0 and CH1.", SUI_MUTED, SUI_PANEL, 1);
++  } else {
++    sui_text(SUI_WX, sui_warn_y[3], "Measuring anyway turns correction off,", SUI_MUTED, SUI_PANEL, 1);
++    sui_text(SUI_WX, sui_warn_y[4], "so the readings can be well off.", SUI_MUTED, SUI_PANEL, 1);
++  }
++  sui_text(SUI_WX, sui_warn_y[5], "Tap outside this box to go back.", SUI_DIM, SUI_PANEL, 1);
++  sui_draw_warn_buttons(0);
++}
++
++//------------------------------------------------------------------------------
++// Calibration wizard: items 0 = cancel, 1 = back, 2 = measure, 3 = skip (THRU only)
++//------------------------------------------------------------------------------
++#define SUI_STEPS 4
++static const struct { uint8_t type; char name[6]; char std[6]; const char *ins; const char *hint; } sui_cal_steps[SUI_STEPS] = {
++  {CAL_OPEN,  "OPEN",  "OPEN",  "Connect OPEN to CH0",  "Nothing on CH1. Finger tight is enough."},
++  {CAL_SHORT, "SHORT", "SHORT", "Connect SHORT to CH0", "Swap it for the OPEN. Keep the cable still."},
++  {CAL_LOAD,  "LOAD",  "50 R",  "Connect LOAD to CH0",  "Use the 50 ohm load from the same kit."},
++  {CAL_THRU,  "THRU",  "CH1",   "Join CH0 to CH1",      "For S21 and cable loss. Skip for antennas."},
++};
++#ifdef SUI_H
++static const sui_rect_t sui_cal_back = {  4, 194,  72, 42};
++static const sui_rect_t sui_cal_skip = { 80, 194,  60, 42};
++#else
++static const sui_rect_t sui_cal_back = { 10, 262, 100, 48};
++static const sui_rect_t sui_cal_skip = {120, 262,  90, 48};
++#endif
++
++static bool sui_can_skip(void) { return sui_step == 3 && sui_band != SUI_BAND_CABLE && sui_cal_for != P_IL; }   // THRU required for cable tests and insertion loss
++
++static void sui_cal_measure_rect(sui_rect_t *r) {
++#ifdef SUI_H
++  r->x = sui_can_skip() ? 144 : 80; r->y = 194; r->h = 42;
++  r->w = 316 - r->x;
++#else
++  r->x = sui_can_skip() ? 220 : 120; r->y = 262; r->h = 48;
++  r->w = 470 - r->x;
++#endif
++}
++
++static void sui_draw_chips(void) {
++  for (int i = 0; i < SUI_STEPS; i++) {
++#ifdef SUI_H
++    sui_rect_t r = {4 + i * 79, 57, 75, 22};
++#else
++    sui_rect_t r = {10 + i * 116, 84, 110, 26};
++#endif
++    pixel_t fill, fg;
++    if (sui_done_mask & (1 << i)) { fill = SUI_GRN_BG; fg = SUI_GREEN; }
++    else if (i == sui_step)       { fill = SUI_ACCENT; fg = SUI_BG; }
++    else                          { fill = SUI_PANEL;  fg = SUI_MUTED; }
++    sui_frame(&r, fill, i == sui_step ? SUI_ACCENT : SUI_BORDER, 1);
++    sui_text(r.x + (r.w - sui_text_width(sui_cal_steps[i].name, 1)) / 2, r.y + (r.h - SUI_FH) / 2 + 1, sui_cal_steps[i].name, fg, fill, 1);
++  }
++}
++
++static void sui_draw_cal_buttons(int pressed, const char *measure_label) {
++  char buf[24];
++  sui_rect_t m; sui_cal_measure_rect(&m);
++  sui_button(&sui_cal_back, sui_step ? "Back" : "Cancel", false, pressed == 1, sui_focus == 1);
++  if (sui_can_skip())
++    sui_button(&sui_cal_skip, "Skip", false, pressed == 3, sui_focus == 3);
++  if (!measure_label) {
++    plot_printf(buf, sizeof buf, "Measure %s", sui_cal_steps[sui_step].name);
++    measure_label = buf;
++  }
++  sui_button(&m, measure_label, true, pressed == 2, sui_focus == 2);
++}
++
++static void sui_cal_title(char *buf, int len) {
++  if (sui_band >= 0) plot_printf(buf, len, "Calibrate %s", sui_bands[sui_band].name);
++  else               plot_printf(buf, len, sui_band == SUI_BAND_CABLE ? "Calibrate cable" : (sui_band == SUI_BAND_HF ? "Calibrate All HF" : "Calibrate range"));
++}
++
++static void sui_draw_cal(void) {
++  char buf[32], pts[16];
++  sui_cal_title(buf, sizeof buf);
++  plot_printf(pts, sizeof pts, "%d points", sweep_points);
++  sui_draw_header(buf, pts, true);
++  sui_draw_chips();
++#ifdef SUI_H
++  {  // Instructions full width, connection sketch under them
++  plot_printf(buf, sizeof buf, "Step %d of %d", sui_step + 1, SUI_STEPS);
++  sui_text(6, 86, buf, SUI_MUTED, SUI_BG, 1);
++  sui_text(6, 100, sui_cal_steps[sui_step].ins, SUI_TEXT, SUI_BG, 2);
++  const char *hint = sui_cal_steps[sui_step].hint;
++  if (sui_step == 3 && !sui_can_skip()) hint = sui_band == SUI_BAND_CABLE ? "Short barrel. Required for cable tests." : "Short barrel. Required for insertion loss.";
++  sui_text(6, 126, hint, SUI_MUTED, SUI_BG, 1);
++  sui_rect_t port = {6, 142, 44, 46};
++  sui_frame(&port, SUI_PANEL, SUI_BORDER, 1);
++  sui_text(port.x + (port.w - sui_text_width("CH0", 1)) / 2, 145, "CH0", SUI_MUTED, SUI_PANEL, 1);
++  sui_frame(&(sui_rect_t){20, 161, 16, 16}, SUI_PANEL, SUI_ACCENT, 2);
++  sui_fill(36, 168, 30, 3, SUI_ACCENT);
++  sui_rect_t std = {66, 156, 52, 26};
++  sui_frame(&std, SUI_ACC_BG, SUI_ACCENT, 2);
++  sui_text(std.x + (std.w - sui_text_width(sui_cal_steps[sui_step].std, 1)) / 2, std.y + 8, sui_cal_steps[sui_step].std, SUI_ACCENT, SUI_ACC_BG, 1);
++  sui_draw_cal_buttons(0, NULL);
++  return;
++  }
++#endif
++  // Connection sketch: CH0 port, lead, standard
++  sui_rect_t port = {14, 136, 60, 60};
++  sui_frame(&port, SUI_PANEL, SUI_BORDER, 1);
++  sui_text(31, 144, "CH0", SUI_MUTED, SUI_PANEL, 1);
++  sui_frame(&(sui_rect_t){34, 166, 20, 20}, SUI_PANEL, SUI_ACCENT, 2);
++  sui_fill(54, 175, 40, 3, SUI_ACCENT);
++  sui_rect_t std = {94, 162, 52, 28};
++  sui_frame(&std, SUI_ACC_BG, SUI_ACCENT, 2);
++  sui_text(std.x + (std.w - sui_text_width(sui_cal_steps[sui_step].std, 1)) / 2, 171, sui_cal_steps[sui_step].std, SUI_ACCENT, SUI_ACC_BG, 1);
++  // Instructions
++  plot_printf(buf, sizeof buf, "Step %d of %d", sui_step + 1, SUI_STEPS);
++  sui_text(166, 128, buf, SUI_MUTED, SUI_BG, 1);
++  sui_text(166, 148, sui_cal_steps[sui_step].ins, SUI_TEXT, SUI_BG, 2);
++  const char *hint = sui_cal_steps[sui_step].hint;
++  if (sui_step == 3 && !sui_can_skip()) hint = sui_band == SUI_BAND_CABLE ? "Use a short barrel. Required for cable tests." : "Use a short barrel. Required for insertion loss.";
++  sui_text(166, 184, hint, SUI_MUTED, SUI_BG, 1);
++  sui_draw_cal_buttons(0, NULL);
++}
++
++//------------------------------------------------------------------------------
++// Save screen: items 0 = (unused), 1 = don't save, 2 = save, 3 = slot down, 4 = slot up
++//------------------------------------------------------------------------------
++#ifdef SUI_H
++static const sui_rect_t sui_save_nosave = {  4, 194, 110, 42};
++static const sui_rect_t sui_save_save   = {118, 194, 198, 42};
++static const sui_rect_t sui_slot_down   = {  4, 106,  44, 44};
++static const sui_rect_t sui_slot_up     = {272, 106,  44, 44};
++#define SUI_SLOT_TX   52                 // slot text area between the arrows
++#define SUI_SLOT_TW  216
++#else
++static const sui_rect_t sui_save_nosave = { 10, 262, 150, 48};
++static const sui_rect_t sui_save_save   = {170, 262, 300, 48};
++static const sui_rect_t sui_slot_down   = { 10, 186,  48, 48};
++static const sui_rect_t sui_slot_up     = {422, 186,  48, 48};
++#define SUI_SLOT_TX   68
++#define SUI_SLOT_TW  344
++#endif
++
++// Default slot: one holding this exact range, else the first empty one, else 0
++static int sui_default_slot(void) {
++  int empty = -1;
++  for (int i = 0; i < SAVEAREA_MAX; i++) {
++    const properties_t *p = get_properties(i);
++    if (p == NULL) { if (empty < 0) empty = i; continue; }
++    if (p->_cal_frequency0 == cal_frequency0 && p->_cal_frequency1 == cal_frequency1) return i;
++  }
++  return empty >= 0 ? empty : 0;
++}
++
++static void sui_draw_slot(void) {
++  char buf[48], range[32];
++  int sy = sui_slot_down.y;
++  sui_fill(SUI_SLOT_TX, sy, SUI_SLOT_TW, sui_slot_down.h, SUI_BG);
++  plot_printf(buf, sizeof buf, "Save to slot %d", sui_slot);
++  sui_text(SUI_SLOT_TX + (SUI_SLOT_TW - sui_text_width(buf, 2)) / 2, sy + 2, buf, SUI_TEXT, SUI_BG, 2);
++  const properties_t *p = get_properties(sui_slot);
++  pixel_t c = SUI_MUTED;
++  if (p == NULL) plot_printf(buf, sizeof buf, "slot is empty");
++  else {
++    sui_freq_range(range, sizeof range, p->_cal_frequency0, p->_cal_frequency1);
++    bool same = p->_cal_frequency0 == cal_frequency0 && p->_cal_frequency1 == cal_frequency1;
++    plot_printf(buf, sizeof buf, "%s %s", same ? "updates" : "replaces", range);
++    if (!same) c = SUI_RED;
++  }
++  sui_text(SUI_SLOT_TX + (SUI_SLOT_TW - sui_text_width(buf, 1)) / 2, sy + sui_slot_down.h - SUI_FH - 5, buf, c, SUI_BG, 1);
++}
++
++static void sui_draw_arrow(const sui_rect_t *r, bool up, bool pressed, bool focused) {
++  sui_frame(r, pressed ? SUI_BORDER : SUI_PANEL, focused ? SUI_ACCENT : SUI_BORDER, focused ? 2 : 1);
++  int cx = r->x + r->w / 2, cy = r->y + r->h / 2;
++  if (up) { sui_thick_line(cx - 5, cy - 10, cx + 4, cy, SUI_TEXT); sui_thick_line(cx + 4, cy, cx - 5, cy + 10, SUI_TEXT); }
++  else    { sui_thick_line(cx + 4, cy - 10, cx - 5, cy, SUI_TEXT); sui_thick_line(cx - 5, cy, cx + 4, cy + 10, SUI_TEXT); }
++}
++
++static void sui_draw_save_controls(int pressed) {
++  sui_draw_arrow(&sui_slot_down, false, pressed == 3, sui_focus == 3);
++  sui_draw_arrow(&sui_slot_up,   true,  pressed == 4, sui_focus == 4);
++  sui_button(&sui_save_nosave, "Don't save", false, pressed == 1, sui_focus == 1);
++  sui_button(&sui_save_save,   "Save", true, pressed == 2, sui_focus == 2);
++}
++
++static void sui_draw_save(void) {
++  char buf[64];
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++#ifdef SUI_H
++  const int sx = 6; const int16_t ly[5] = {26, 54, 68, 82, 98};
++#else
++  const int sx = 20; const int16_t ly[5] = {44, 80, 100, 118, 172};
++#endif
++  sui_text(sx, ly[0], "Calibration done", SUI_GREEN, SUI_BG, 2);
++  char range[32];
++  sui_freq_range(range, sizeof range, cal_frequency0, cal_frequency1);
++  plot_printf(buf, sizeof buf, "%s, %s, %d points", sui_band >= 0 ? sui_bands[sui_band].name : (sui_band == SUI_BAND_CABLE ? "Cable" : (sui_band == SUI_BAND_HF ? "All HF" : "Custom")), range, cal_sweep_points);
++  sui_text(sx, ly[1], buf, SUI_TEXT, SUI_BG, 1);
++  sui_text(sx, ly[2], sui_done_mask & 8 ? "OPEN, SHORT, LOAD and THRU measured." : "OPEN, SHORT and LOAD measured; THRU skipped.", SUI_MUTED, SUI_BG, 1);
++  sui_text(sx, ly[3], LCD_WIDTH == 320 ? "Saved slots load when you pick a band." : "Saved slots load automatically when you pick a band.", SUI_MUTED, SUI_BG, 1);
++  sui_fill(SUI_T(10, 4), ly[4], LCD_WIDTH - 2 * SUI_T(10, 4), 1, SUI_BORDER);
++  sui_draw_slot();
++  sui_draw_save_controls(0);
++}
++
++//------------------------------------------------------------------------------
++// Antenna results (checkpoint 3): SWR view and Smith view, redrawn after every sweep
++//------------------------------------------------------------------------------
++#include "vna_math.h"
++
++#ifdef SUI_H
++#define SUI_PL_X   22            // SWR plot box
++#define SUI_PL_Y   70
++#define SUI_PL_W   294
++#define SUI_PL_H   110
++#define SUI_SM_X   4             // Smith chart square
++#define SUI_SM_Y   22
++#define SUI_SM_S   170
++#define SUI_SM_R   82.0f
++#else
++#define SUI_PL_X   30            // SWR plot box
++#define SUI_PL_Y   96
++#define SUI_PL_W   440
++#define SUI_PL_H   140
++#define SUI_SM_X   10            // Smith chart square
++#define SUI_SM_Y   30
++#define SUI_SM_S   228
++#define SUI_SM_R   110.0f
++#endif
++#ifdef SUI_H
++#define SUI_TL_PAD  5            // tile text inset
++#define SUI_TL_LY   3            // tile label line
++#define SUI_TL_VY2 21            // tile value line, large
++#define SUI_TL_VY1 27            // tile value line, normal
++#define SUI_TL_FY  15            // tile value area top (partial repaint)
++#else
++#define SUI_TL_PAD  8
++#define SUI_TL_LY   7
++#define SUI_TL_VY2 26
++#define SUI_TL_VY1 34
++#define SUI_TL_FY  22
++#endif
++
++static uint16_t sui_mk;          // Smith view marker index
++static bool     sui_ant_manual;  // Antenna: marker moved by hand (false = it follows the dip)
++static uint8_t  sui_smith_from = SUI_RESULT;   // screen the Smith view's SWR button returns to
++static bool    sui_partial;     // sweep update: repaint values only, not frames (less flicker)
++
++typedef struct {
++  int   dip;                     // point index of minimum SWR
++  float swr_min;
++  float bw_lo, bw_hi;            // 2:1 edges in Hz (0 = not found)
++  bool  lo_open, hi_open;        // 2:1 region runs into the sweep edge
++} sui_result_t;
++static sui_result_t sui_res;
++
++static float sui_swr(int i) {
++  float g = vna_sqrtf(measured[0][i][0] * measured[0][i][0] + measured[0][i][1] * measured[0][i][1]);
++  if (g >= 0.98f) return 99.0f;
++  return (1.0f + g) / (1.0f - g);
++}
++
++// Frequency where SWR crosses 2.0 between points a and b
++static float sui_cross(int a, int b) {
++  float sa = sui_swr(a), sb = sui_swr(b);
++  float t = (sa == sb) ? 0.0f : (2.0f - sa) / (sb - sa);
++  return (float)getFrequency(a) + t * ((float)getFrequency(b) - (float)getFrequency(a));
++}
++
++static void sui_analyze(void) {
++  int n = sweep_points;
++  sui_res.dip = 0; sui_res.swr_min = sui_swr(0);
++  for (int i = 1; i < n; i++) { float s = sui_swr(i); if (s < sui_res.swr_min) { sui_res.swr_min = s; sui_res.dip = i; } }
++  sui_res.bw_lo = sui_res.bw_hi = 0; sui_res.lo_open = sui_res.hi_open = false;
++  if (sui_res.swr_min > 2.0f) return;
++  int i = sui_res.dip;
++  while (i > 0 && sui_swr(i - 1) <= 2.0f) i--;
++  if (i == 0) { sui_res.lo_open = true; sui_res.bw_lo = getFrequency(0); } else sui_res.bw_lo = sui_cross(i - 1, i);
++  i = sui_res.dip;
++  while (i < n - 1 && sui_swr(i + 1) <= 2.0f) i++;
++  if (i == n - 1) { sui_res.hi_open = true; sui_res.bw_hi = getFrequency(n - 1); } else sui_res.bw_hi = sui_cross(i, i + 1);
++}
++
++// Number formatting without float printf: value with d decimals
++static void sui_fmt(char *buf, int len, float v, int d, const char *unit) {
++  static const int p10[] = {1, 10, 100, 1000};
++  bool neg = v < 0; if (neg) v = -v;
++  int whole = (int)v, frac = (int)((v - whole) * p10[d] + 0.5f);
++  if (frac >= p10[d]) { whole++; frac -= p10[d]; }
++  const char *sg = neg ? "-" : "";
++  if      (d == 0) plot_printf(buf, len, "%s%d%s", sg, whole, unit);
++  else if (d == 1) plot_printf(buf, len, "%s%d.%01d%s", sg, whole, frac, unit);
++  else if (d == 2) plot_printf(buf, len, "%s%d.%02d%s", sg, whole, frac, unit);
++  else             plot_printf(buf, len, "%s%d.%03d%s", sg, whole, frac, unit);
++}
++
++static void sui_fmt_mhz(char *buf, int len, float hz) {
++  sui_fmt(buf, len, hz * 1e-6f, 3, "");
++}
++
++static void sui_impedance(int i, float *r, float *x) {
++  float gr = measured[0][i][0], gi = measured[0][i][1];
++  float d = (1.0f - gr) * (1.0f - gr) + gi * gi;
++  if (d < 1e-9f) d = 1e-9f;
++  *r = 50.0f * (1.0f - gr * gr - gi * gi) / d;
++  *x = 50.0f * (2.0f * gi) / d;
++}
++
++static void sui_fmt_z(char *buf, int len, int i) {
++  float r, x; sui_impedance(i, &r, &x);
++  char rs[12], xs[12];
++  sui_fmt(rs, sizeof rs, r, r < 100.0f ? 1 : 0, "");
++  sui_fmt(xs, sizeof xs, x < 0 ? -x : x, (x > -100.0f && x < 100.0f) ? 1 : 0, "");
++  plot_printf(buf, len, "%s%cj%s", rs, x < 0 ? '-' : '+', xs);
++}
++// Z for a tile: drop the decimals if that keeps the value at full size
++static void sui_fmt_z_tile(char *buf, int len, int i, int w) {
++  sui_fmt_z(buf, len, i);
++  if (sui_text_width(buf, 2) <= w - 2 * SUI_TL_PAD + 2) return;
++  float r, x; sui_impedance(i, &r, &x);
++  plot_printf(buf, len, "%d%cj%d", (int)(r + 0.5f), x < 0 ? '-' : '+', (int)((x < 0 ? -x : x) + 0.5f));
++}
++
++// --- SWR view ---------------------------------------------------------------
++static float sui_swr_top(void) { return sui_res.swr_min < 2.5f ? 3.0f : (sui_res.swr_min < 5.0f ? 6.0f : 11.0f); }
++
++static int sui_swr_y(float s, float top) {
++  if (s > top) s = top;
++  int y = (SUI_PL_H - 1) - (int)((s - 1.0f) / (top - 1.0f) * (SUI_PL_H - 1) + 0.5f);
++  return y < 0 ? 0 : y;
++}
++
++static float sui_swr_at_col(int col) {
++  int n = sweep_points;
++  float t = (float)col * (n - 1) / (SUI_PL_W - 1);
++  int i = (int)t; if (i >= n - 1) return sui_swr(n - 1);
++  float f = t - i;
++  return sui_swr(i) * (1.0f - f) + sui_swr(i + 1) * f;
++}
++
++static int sui_col_of_freq(float f) {
++  float f0 = getFrequency(0), f1 = getFrequency(sweep_points - 1);
++  if (f1 <= f0) return 0;
++  int c = (int)((f - f0) / (f1 - f0) * (SUI_PL_W - 1) + 0.5f);
++  return c < 0 ? 0 : (c >= SUI_PL_W ? SUI_PL_W - 1 : c);
++}
++
++static void sui_render_swr(void) {
++  float top = sui_swr_top();
++  int y2 = sui_swr_y(2.0f, top);
++  int band_a = -1, band_b = -1;
++  if (sui_band >= 0) { band_a = sui_col_of_freq(sui_bands[sui_band].lo); band_b = sui_col_of_freq(sui_bands[sui_band].hi); }
++  int bw_a = -1, bw_b = -1;
++  if (sui_res.bw_hi > 0) { bw_a = sui_col_of_freq(sui_res.bw_lo); bw_b = sui_col_of_freq(sui_res.bw_hi); }
++  int dip_col = sui_col_of_freq(getFrequency(sui_res.dip));
++  int dip_y = sui_swr_y(sui_res.swr_min, top);
++  int mk_col = -1, mk_y = 0;      // hand-moved marker: dotted line and a ring on the trace
++  if (sui_ant_manual && sui_mk < sweep_points) { mk_col = sui_col_of_freq(getFrequency(sui_mk)); mk_y = sui_swr_y(sui_swr(sui_mk), top); }
++  const int SW = SPI_BUFFER_SIZE / SUI_PL_H;
++  for (int sx = 0; sx < SUI_PL_W; sx += SW) {
++    int w = SUI_PL_W - sx < SW ? SUI_PL_W - sx : SW;
++    for (int x = 0; x < w; x++) {
++      int col = sx + x;
++      pixel_t bg = (col >= band_a && col <= band_b) ? SUI_PANEL : SUI_BG;
++      int ya = sui_swr_y(sui_swr_at_col(col), top);
++      int yb = col + 1 < SUI_PL_W ? sui_swr_y(sui_swr_at_col(col + 1), top) : ya;
++      int t0 = ya < yb ? ya : yb, t1 = (ya < yb ? yb : ya) + 1;
++      for (int y = 0; y < SUI_PL_H; y++) {
++        pixel_t c = bg;
++        if (y == SUI_PL_H - 1) c = SUI_BORDER;
++        else if (y == y2 && ((col >> 2) & 1)) c = SUI_DIM;
++        if (y >= y2 - 1 && y <= y2 + 1 && col >= bw_a && col <= bw_b && bw_a >= 0) c = SUI_CYAN;
++        if (y >= t0 && y <= t1) c = SUI_ACCENT;
++        int dy = dip_y - 6 - y, dx = col - dip_col;     // dip marker: small triangle above the trace
++        if (dy >= 0 && dy < 7 && dx >= -dy && dx <= dy) c = SUI_TEXT;
++        if (mk_col >= 0) {
++          int rx = col - mk_col, ry = y - mk_y, d2 = rx * rx + ry * ry;
++          if (col == mk_col && (y & 1) && c != SUI_ACCENT) c = SUI_TEXT;
++          if (d2 <= 20) c = d2 >= 8 ? SUI_TEXT : SUI_BG;
++        }
++        spi_buffer[y * w + x] = c;
++      }
++    }
++    lcd_bulk(SUI_PL_X + sx, SUI_PL_Y, w, SUI_PL_H);
++  }
++  // Axis labels
++  char buf[20];
++  sui_fill(0, SUI_PL_Y - 4, SUI_PL_X, SUI_PL_H + 8, SUI_BG);
++  sui_fmt(buf, sizeof buf, top, 0, "");
++  sui_text(6, SUI_PL_Y, buf, SUI_MUTED, SUI_BG, 1);
++  sui_text(6, SUI_PL_Y + y2 - 5, "2", SUI_MUTED, SUI_BG, 1);
++  sui_text(6, SUI_PL_Y + SUI_PL_H - SUI_FH, "1", SUI_MUTED, SUI_BG, 1);
++  sui_fill(SUI_PL_X, SUI_PL_Y + SUI_PL_H + 2, SUI_PL_W, 12, SUI_BG);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(0));
++  sui_text(SUI_PL_X, SUI_PL_Y + SUI_PL_H + 3, buf, SUI_MUTED, SUI_BG, 1);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(sweep_points - 1));
++  sui_text(SUI_PL_X + SUI_PL_W - sui_text_width(buf, 1), SUI_PL_Y + SUI_PL_H + 3, buf, SUI_MUTED, SUI_BG, 1);
++  if (mk_col >= 0) {              // marker frequency at the top, beside the line
++    sui_fmt_mhz(buf, sizeof buf, getFrequency(sui_mk));
++    int tw = sui_text_width(buf, 1), x = mk_col + 4;
++    if (x + tw > SUI_PL_W - 2) x = mk_col - 4 - tw;
++    pixel_t bg = (x >= band_a && x + tw <= band_b) ? SUI_PANEL : SUI_BG;
++    sui_text(SUI_PL_X + x, SUI_PL_Y + 4, buf, SUI_TEXT, bg, 1);
++  }
++}
++
++#ifdef SUI_H
++static const sui_rect_t sui_tile[4] = {{4, 22, 66, 44}, {74, 22, 82, 44}, {160, 22, 68, 44}, {232, 22, 84, 44}};
++#else
++static const sui_rect_t sui_tile[4] = {{10, 30, 96, 58}, {112, 30, 112, 58}, {230, 30, 100, 58}, {336, 30, 134, 58}};
++#endif
++
++static void sui_draw_tile_value_r(const sui_rect_t *r, const char *label, const char *value, pixel_t vc) {
++  if (sui_partial) sui_fill(r->x + 2, r->y + SUI_TL_FY, r->w - 4, r->h - SUI_TL_FY - 2, SUI_PANEL);
++  else {
++    sui_frame(r, SUI_PANEL, SUI_BORDER, 1);
++    sui_text(r->x + SUI_TL_PAD, r->y + SUI_TL_LY, label, SUI_MUTED, SUI_PANEL, 1);
++  }
++  int size = sui_text_width(value, 2) <= r->w - 2 * SUI_TL_PAD + 2 ? 2 : 1;
++  sui_text(r->x + SUI_TL_PAD, r->y + (size == 2 ? SUI_TL_VY2 : SUI_TL_VY1), value, vc, SUI_PANEL, size);
++}
++static void sui_draw_tile_value(int t, const char *label, const char *value, pixel_t vc) {
++  sui_draw_tile_value_r(&sui_tile[t], label, value, vc);
++}
++
++static void sui_draw_result_values(void) {
++  char buf[24];
++  sui_fmt(buf, sizeof buf, sui_res.swr_min, sui_res.swr_min < 10.0f ? 2 : 1, "");
++  sui_draw_tile_value(0, "SWR min", sui_res.swr_min >= 99.0f ? "--" : buf, SUI_ACCENT);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(sui_res.dip));
++  sui_draw_tile_value(1, SUI_T("Dip at, MHz", "Dip, MHz"), buf, SUI_TEXT);
++  if (!sui_partial && sui_ant_manual) {   // tapping Dip at puts the marker back on the dip
++    const sui_rect_t *r = &sui_tile[1];
++    sui_text(r->x + r->w - SUI_TL_PAD - sui_text_width("tap", 1), r->y + SUI_TL_LY, "tap", SUI_CYAN, SUI_PANEL, 1);
++  }
++  if (!sui_partial && sui_focus == 6) {   // jog focus on the Dip at tile
++    const sui_rect_t *r = &sui_tile[1];
++    sui_fill(r->x, r->y, r->w, 2, SUI_ACCENT); sui_fill(r->x, r->y + r->h - 2, r->w, 2, SUI_ACCENT);
++    sui_fill(r->x, r->y, 2, r->h, SUI_ACCENT); sui_fill(r->x + r->w - 2, r->y, 2, r->h, SUI_ACCENT);
++  }
++  if (sui_ant_manual && sui_mk < sweep_points) {
++    float sm = sui_swr(sui_mk);
++    sui_fmt(buf, sizeof buf, sm, sm < 10.0f ? 2 : 1, "");
++    sui_draw_tile_value(2, SUI_T("SWR, marker", "SWR mk"), sm >= 99.0f ? "--" : buf, SUI_CYAN);
++    sui_fmt_z_tile(buf, sizeof buf, sui_mk, sui_tile[3].w);
++    sui_draw_tile_value(3, SUI_T("Z marker, ohm", "Z mk"), buf, SUI_TEXT);
++    return;
++  }
++  if (sui_res.bw_hi <= 0) plot_printf(buf, sizeof buf, "none");
++  else {
++    char v[16]; float bw = sui_res.bw_hi - sui_res.bw_lo;
++    if (bw < 1e6f) sui_fmt(v, sizeof v, bw * 1e-3f, 0, ""); else sui_fmt(v, sizeof v, bw * 1e-6f, 2, "M");
++    plot_printf(buf, sizeof buf, "%s%s", (sui_res.lo_open || sui_res.hi_open) ? ">" : "", v);
++  }
++  sui_draw_tile_value(2, SUI_T("2:1 BW, kHz", "2:1, kHz"), buf, SUI_TEXT);
++  sui_fmt_z_tile(buf, sizeof buf, sui_res.dip, sui_tile[3].w);
++  sui_draw_tile_value(3, SUI_T("Z at dip, ohm", "Z at dip"), buf, SUI_TEXT);
++}
++
++// SWR view items: 0 back, 1 marker left, 2 marker right, 3 Smith, 4 hold, 5 save, 6 the Dip at tile
++#ifdef SUI_H
++#define SUI_BTN_Y 196            // bottom button row
++#define SUI_BTN_H  40
++#else
++#define SUI_BTN_Y 264
++#define SUI_BTN_H  48
++#endif
++#if defined(__USE_SD_CARD__) || defined(SUI_SIM_SAVE)
++#define SUI_HAS_SAVE
++#define SUI_SAVE_W(w) (w)
++#else
++#define SUI_SAVE_W(w) 0          // no SD card: no Save buttons (w 0 = not drawn, not tappable)
++#endif
++#ifdef SUI_H
++static const sui_rect_t sui_res_btn[6] = {{4, 196, 44, 40}, {52, 196, 44, 40}, {100, 196, 44, 40}, {148, 196, 84, 40}, {236, 196, 80, 40}, {316, 196, SUI_SAVE_W(0), 40}};
++#else
++static const sui_rect_t sui_res_btn[6] = {{10, 264, 48, 48}, {64, 264, 48, 48}, {118, 264, 48, 48}, {172, 264, 86, 48}, {264, 264, 74, 48}, {344, 264, SUI_SAVE_W(126), 48}};
++#endif
++
++static void sui_draw_result_buttons(int pressed, bool smith) {
++  // back arrow
++  const sui_rect_t *b = &sui_res_btn[0];
++  bool f0 = sui_focus == 0;
++  sui_frame(b, pressed == 1 ? SUI_BORDER : SUI_PANEL, f0 ? SUI_ACCENT : SUI_BORDER, f0 ? 2 : 1);
++  int cx = b->x + b->w / 2, cy = b->y + b->h / 2;
++  sui_thick_line(cx + 4, cy - 10, cx - 5, cy, SUI_TEXT);
++  sui_thick_line(cx - 5, cy, cx + 4, cy + 10, SUI_TEXT);
++  if (smith) return;
++  for (int a = 0; a < 2; a++) {
++    const sui_rect_t *r = &sui_res_btn[1 + a];
++    sui_button(r, "", false, pressed == 2 + a, sui_focus == 1 + a);
++    sui_triangle(r->x + r->w / 2, r->y + r->h / 2, a ? 1 : -1, SUI_TEXT);
++  }
++  sui_button(&sui_res_btn[3], "Smith", false, pressed == 4, sui_focus == 3);
++  sui_button(&sui_res_btn[4], (sweep_mode & SWEEP_ENABLE) ? "Hold" : "Run", false, pressed == 5, sui_focus == 4);
++  sui_button(&sui_res_btn[5], "Save S1P", false, pressed == 6, sui_focus == 5);
++}
++
++static void sui_draw_result(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_analyze();
++  sui_draw_result_values();
++  sui_render_swr();
++  sui_draw_result_buttons(0, false);
++}
++
++// --- Smith view -------------------------------------------------------------
++static const float sui_r_circ[] = {0.2f, 0.5f, 1.0f, 2.0f, 5.0f};
++
++static void sui_mk_xy(int i, float *px, float *py) {
++  *px = SUI_SM_S / 2 + measured[0][i][0] * SUI_SM_R;
++  *py = SUI_SM_S / 2 - measured[0][i][1] * SUI_SM_R;
++}
++
++static void sui_render_smith(void) {
++  const int SW = SPI_BUFFER_SIZE / SUI_SM_S;
++  const float c0 = SUI_SM_S / 2, eps = 0.6f / SUI_SM_R;
++  float mx, my; sui_mk_xy(sui_mk, &mx, &my);
++  int n = sweep_points;
++  for (int sx = 0; sx < SUI_SM_S; sx += SW) {
++    int w = SUI_SM_S - sx < SW ? SUI_SM_S - sx : SW;
++    // background and grid. Distance to a constant-r or constant-x line in the
++    // Gamma plane is |r - rk| * |1 - Gamma|^2 / 2 (conformal map), so no sqrt is needed.
++    for (int x = 0; x < w; x++) {
++      float gr = (sx + x - c0) / SUI_SM_R;
++      for (int y = 0; y < SUI_SM_S; y++) {
++        float gi = (c0 - y) / SUI_SM_R;
++        float m2 = gr * gr + gi * gi;
++        pixel_t c = SUI_BG;
++        if (m2 <= (1.0f + eps) * (1.0f + eps)) {
++          c = SUI_PANEL;
++          bool grid = (m2 > (1.0f - eps) * (1.0f - eps)) || (gi > -eps && gi < eps);
++          float d2 = (1.0f - gr) * (1.0f - gr) + gi * gi;
++          if (!grid && d2 > 1e-6f) {
++            float inv = 1.0f / d2, r = (1.0f - m2) * inv, xr = 2.0f * gi * inv, lim = eps * 2.0f * inv;
++            for (int k = 0; k < 5 && !grid; k++) {
++              float rk = sui_r_circ[k], dr = r - rk, dx1 = xr - rk, dx2 = xr + rk;
++              if ((dr > -lim && dr < lim) || (dx1 > -lim && dx1 < lim) || (dx2 > -lim && dx2 < lim)) grid = true;
++            }
++          }
++          if (grid) c = SUI_BORDER;
++          float s = m2 - (1.0f / 9.0f);      // SWR 2:1 circle (|Gamma| = 1/3), dashed
++          if (s > -0.67f * eps && s < 0.67f * eps && (((int)(vna_atan2f(gi, gr) * 12.0f)) & 1)) c = SUI_CYAN;
++        }
++        spi_buffer[y * w + x] = c;
++      }
++    }
++    // trace: segments rasterised into this strip, 2 px wide
++    for (int i = 0; i + 1 < n; i++) {
++      float x0, y0, x1, y1; sui_mk_xy(i, &x0, &y0); sui_mk_xy(i + 1, &x1, &y1);
++      if ((x0 < sx - 1 && x1 < sx - 1) || (x0 > sx + w && x1 > sx + w)) continue;
++      float dx = x1 - x0, dy = y1 - y0;
++      int steps = (int)(vna_sqrtf(dx * dx + dy * dy) * 2) + 1;
++      for (int k = 0; k <= steps; k++) {
++        int px = (int)(x0 + dx * k / steps) - sx, py = (int)(y0 + dy * k / steps);
++        for (int ox = 0; ox < 2; ox++) for (int oy = 0; oy < 2; oy++) {
++          int qx = px + ox, qy = py + oy;
++          if (qx >= 0 && qx < w && qy >= 0 && qy < SUI_SM_S) spi_buffer[qy * w + qx] = SUI_ACCENT;
++        }
++      }
++    }
++    // marker ring
++    for (int x = 0; x < w; x++) for (int y = (int)my - 8; y <= (int)my + 8; y++) {
++      if (y < 0 || y >= SUI_SM_S) continue;
++      float ddx = sx + x - mx, ddy = y - my, d = vna_sqrtf(ddx * ddx + ddy * ddy);
++      if (d > 4.0f && d < 6.5f) spi_buffer[y * w + x] = SUI_TEXT;
++    }
++    lcd_bulk(SUI_SM_X + sx, SUI_SM_Y, w, SUI_SM_S);
++  }
++}
++
++static void sui_draw_smith_values(void) {
++  char v[20];
++  int i = sui_mk;
++#ifdef SUI_H
++  sui_rect_t box = {178, 22, 138, 170};
++  const int rh = 31, ry = 25, tx = 184, vy = 11;
++#else
++  sui_rect_t box = {246, 30, 224, 228};
++  const int rh = 37, ry = 34, tx = 254, vy = 13;
++#endif
++  if (sui_partial) sui_fill(box.x + 1, box.y + 1, box.w - 2, box.h - 2, SUI_PANEL);
++  else {
++    sui_fill(box.x, box.y, box.w, box.h, SUI_BG);
++    sui_frame(&box, SUI_PANEL, SUI_BORDER, 1);
++  }
++  float r, x; sui_impedance(i, &r, &x);
++  float f = getFrequency(i), w = 2.0f * VNA_PI * f;
++  float gr = measured[0][i][0], gi = measured[0][i][1], l = gr * gr + gi * gi;
++  const char *k[6] = {i == sui_res.dip ? "Marker (at dip)" : "Marker", "Z, ohm", "", "SWR", SUI_T("Return loss", "RL"), SUI_T("Reflection coefficient", "Refl")};
++  char val[6][32];
++  sui_fmt_mhz(v, sizeof v, f);
++  plot_printf(val[0], 32, "%s MHz", v);
++  sui_fmt_z(val[1], 32, i);
++  if (x > 0.5f)       { float L = x / w;           k[2] = "Series L"; if (L < 1e-6f) sui_fmt(val[2], 32, L * 1e9f, 1, " nH"); else sui_fmt(val[2], 32, L * 1e6f, 2, " uH"); }
++  else if (x < -0.5f) { float C = -1.0f / (w * x); k[2] = "Series C"; if (C < 1e-9f) sui_fmt(val[2], 32, C * 1e12f, 0, " pF"); else sui_fmt(val[2], 32, C * 1e9f, 2, " nF"); }
++  else                { k[2] = "Reactance"; plot_printf(val[2], 32, "resistive"); }
++  float s = sui_swr(i);
++  if (s >= 99.0f) plot_printf(val[3], 32, "--"); else sui_fmt(val[3], 32, s, 2, "");
++  if (l < 1e-12f) plot_printf(val[4], 32, "> 60 dB"); else sui_fmt(val[4], 32, -vna_log10f_x_10(l), 1, " dB");
++  char ang[12];
++  sui_fmt(v, sizeof v, vna_sqrtf(l), 3, "");
++  sui_fmt(ang, sizeof ang, vna_atan2f_deg(gi, gr), 0, " deg");
++  plot_printf(val[5], 32, "%s, %s", v, ang);
++  (void)r;
++  // One row per value: small label, large value (falls back to normal size if too wide)
++  for (int j = 0; j < 6; j++) {
++    int y = ry + j * rh;
++#ifdef SUI_H
++    if (j >= 3) {        // last three on one line each: label left, value right
++      y = ry + 3 * rh + (j - 3) * 24 + 4;
++      sui_text(tx, y + 5, k[j], SUI_MUTED, SUI_PANEL, 1);
++      int vs = sui_text_width(k[j], 1) + 8 + sui_text_width(val[j], 2) <= box.w - 12 ? 2 : 1;
++      sui_text(box.x + box.w - 6 - sui_text_width(val[j], vs), vs == 2 ? y : y + 5, val[j], SUI_TEXT, SUI_PANEL, vs);
++      continue;
++    }
++#endif
++    sui_text(tx, y, k[j], SUI_MUTED, SUI_PANEL, 1);
++    int size = sui_text_width(val[j], 2) <= box.w - 16 ? 2 : 1;
++    sui_text(tx, y + (size == 2 ? vy : vy + 3), val[j], j == 0 ? SUI_ACCENT : SUI_TEXT, SUI_PANEL, size);
++  }
++}
++
++// Smith view items: 0 back, 1 SWR, 2 marker left, 3 marker right, 4 to dip, 5 save
++#ifdef SUI_H
++static const sui_rect_t sui_sm_btn[6] = {{4, 196, 44, 40}, {52, 196, 70, 40}, {126, 196, 52, 40}, {182, 196, 52, 40}, {238, 196, 78, 40}, {316, 196, SUI_SAVE_W(0), 40}};
++#else
++static const sui_rect_t sui_sm_btn[6] = {{10, 266, 48, 46}, {64, 266, 100, 46}, {170, 266, 60, 46}, {236, 266, 60, 46}, {302, 266, 80, 46}, {388, 266, SUI_SAVE_W(82), 46}};
++#endif
++
++static void sui_draw_smith_buttons(int pressed) {
++  sui_draw_result_buttons(pressed == 1 ? 1 : 0, true);
++  sui_button(&sui_sm_btn[1], "SWR",  false, pressed == 2, sui_focus == 1);
++  sui_button(&sui_sm_btn[2], "",     false, pressed == 3, sui_focus == 2);
++  sui_button(&sui_sm_btn[3], "",     false, pressed == 4, sui_focus == 3);
++  for (int a = 0; a < 2; a++) {  // arrows
++    const sui_rect_t *b = &sui_sm_btn[2 + a];
++    sui_triangle(b->x + b->w / 2, b->y + b->h / 2, a ? 1 : -1, SUI_TEXT);
++  }
++  sui_button(&sui_sm_btn[4], "Dip",  false, pressed == 5, sui_focus == 4);
++  sui_button(&sui_sm_btn[5], "Save", false, pressed == 6, sui_focus == 5);
++}
++
++static void sui_draw_smith(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_analyze();
++  if (sui_mk >= sweep_points) sui_mk = sui_res.dip;
++  sui_render_smith();
++  sui_draw_smith_values();
++  sui_draw_smith_buttons(0);
++}
++
++
++#ifdef __USE_SD_CARD__
++// Save the current sweep as an S1P file with an automatic name, staying in Simple mode
++static void sui_save_snp(uint8_t fmt) {
++  char name[FF_LFN_BUF];
++  bool running = sweep_mode & SWEEP_ENABLE;
++  if (running) toggle_sweep();
++#if FF_USE_LFN >= 1
++  uint32_t tr = rtc_get_tr_bcd(), dr = rtc_get_dr_bcd();
++  plot_printf(name, FF_LFN_BUF, "VNA_%06x_%06x.%s", dr, tr, file_opt[fmt].ext);
++#else
++  plot_printf(name, FF_LFN_BUF, "%08x.%s", rtc_get_FAT(), file_opt[fmt].ext);
++#endif
++  FRESULT res = ui_create_file(name);
++  if (res == FR_OK) { res = save_snp(fs_file, fmt); f_close(fs_file); }
++  if (running) toggle_sweep();
++  ui_message_box("SD CARD SAVE", res == FR_OK ? name : "  Fail write  ", 2000);
++}
++#endif
++
++//------------------------------------------------------------------------------
++// Cable tests (checkpoint 4): loss and length through a cable from CH0 to CH1.
++// Fixed sweep 0.5 to 200.5 MHz, 401 points (0.5 MHz steps), needs a THRU calibration.
++//------------------------------------------------------------------------------
++// Start = step, so the fault-location transform sees a harmonic grid: 0.5 MHz steps from 0.5 MHz
++// on the H4 (401 points), 2 MHz steps from 2 MHz on the H (101 points)
++#define SUI_CBL_F0      (200000000U / (SUI_CBL_POINTS - 1))
++#define SUI_CBL_F1      (SUI_CBL_F0 + 200000000U)
++#define SUI_CBL_POINTS  (SWEEP_POINTS_MAX < 401 ? SWEEP_POINTS_MAX : 401)   // the H has 101 at most
++
++typedef struct { char name[8]; uint8_t vf; } sui_coax_t;   // vf in percent
++static const sui_coax_t sui_coax[] = {
++  {"RG-58", 66}, {"RG-8X", 78}, {"RG-213", 66},
++  {"RG-174", 66}, {"RG-316", 70}, {"LMR-240", 84},
++  {"LMR-400", 85}, {"9913", 84}, {"LDF4-50", 88},
++};
++#define SUI_COAX_COUNT  ((int)ARRAY_COUNT(sui_coax))
++static uint8_t  sui_coax_sel = 1;          // index, SUI_COAX_COUNT = custom
++static uint8_t  sui_vf_custom = 66;
++static uint16_t sui_prev_points;           // sweep points before the cable screen
++
++static int sui_vf(void) { return sui_coax_sel < SUI_COAX_COUNT ? sui_coax[sui_coax_sel].vf : sui_vf_custom; }
++
++// Saved calibration with THRU covering the cable sweep (-2 = current, -1 = none)
++static int sui_find_cable_cal(void) {
++  if ((cal_status & CALSTAT_APPLY) && (cal_status & CALSTAT_ET) && cal_frequency0 <= SUI_CBL_F0 && cal_frequency1 >= SUI_CBL_F1)
++    return -2;
++  int best = -1; freq_t best_span = 0;
++  for (int i = 0; i < SAVEAREA_MAX; i++) {
++    const properties_t *p = get_properties(i);
++    if (p == NULL || !(p->_cal_status & CALSTAT_APPLY) || !(p->_cal_status & CALSTAT_ET)) continue;
++    if (p->_cal_frequency0 > SUI_CBL_F0 || p->_cal_frequency1 < SUI_CBL_F1) continue;
++    freq_t span = p->_cal_frequency1 - p->_cal_frequency0;
++    if (best < 0 || span < best_span) { best = i; best_span = span; }
++  }
++  return best;
++}
++
++static void sui_cable_sweep(void) {
++  set_sweep_frequency(ST_START, SUI_CBL_F0);
++  set_sweep_frequency(ST_STOP,  SUI_CBL_F1);
++  set_sweep_points(SUI_CBL_POINTS);
++}
++
++// --- analysis ---------------------------------------------------------------
++typedef struct {
++  bool  signal;            // something is connected to CH1
++  bool  aliased;           // phase steps too large: cable too long for 0.5 MHz steps
++  float delay;             // seconds
++  float loss_max;          // dB over the sweep
++} sui_cable_t;
++static sui_cable_t sui_cbl;
++
++static float sui_loss(int i) {
++  float l = measured[1][i][0] * measured[1][i][0] + measured[1][i][1] * measured[1][i][1];
++  if (l < 1e-10f) return 100.0f;
++  return -vna_log10f_x_10(l);
++}
++
++static void sui_cable_analyze(void) {
++  int n = sweep_points;
++  sui_cbl.loss_max = 0; int far = 0;
++  for (int i = 0; i < n; i++) { float l = sui_loss(i); if (l > sui_cbl.loss_max) sui_cbl.loss_max = l; if (l > 40.0f) far++; }
++  sui_cbl.signal = far < n / 2;
++  // Group delay: least-squares slope of unwrapped S21 phase against frequency.
++  // Points are evenly spaced, so slope = sum((f - fmean) * phi) / sum((f - fmean)^2).
++  float f0 = getFrequency(0) * 1e-6f, df = (getFrequency(n - 1) - getFrequency(0)) * 1e-6f / (n - 1);
++  float fm = f0 + df * (n - 1) / 2, num = 0, den = 0, unwrap = 0, prev = 0;
++  int big = 0;
++  for (int i = 0; i < n; i++) {
++    float ph = vna_atan2f(measured[1][i][1], measured[1][i][0]);
++    if (i) {
++      float d = ph - prev;
++      while (d >  VNA_PI) d -= 2 * VNA_PI;
++      while (d < -VNA_PI) d += 2 * VNA_PI;
++      if (d > 0.8f * VNA_PI || d < -0.8f * VNA_PI) big++;
++      unwrap += d;
++    }
++    prev = ph;
++    float fc = f0 + df * i - fm;
++    num += fc * unwrap; den += fc * fc;
++  }
++  float slope = den > 0 ? num / den : 0;             // rad per MHz
++  sui_cbl.delay = -slope / (2 * VNA_PI) * 1e-6f;     // seconds
++  sui_cbl.aliased = big > n / 20;
++}
++
++// --- drawing ----------------------------------------------------------------
++#ifdef SUI_H
++#define SUI_CP_X 22
++#define SUI_CP_Y 70
++#define SUI_CP_W 294
++#define SUI_CP_H 64
++static const sui_rect_t sui_cbl_tile[3] = {{4, 22, 124, 44}, {132, 22, 72, 44}, {208, 22, 108, 44}};
++static const char *const sui_cbl_spot_name[5] = {"3.5M dB", "14M dB", "28M dB", "50M dB", "146M dB"};
++#define SUI_SPOT_RECT(k) ((sui_rect_t){4 + (k) * 63, 148, 59, 44})
++#else
++#define SUI_CP_X 34
++#define SUI_CP_Y 96
++#define SUI_CP_W 436
++#define SUI_CP_H 96
++static const sui_rect_t sui_cbl_tile[3] = {{10, 30, 200, 58}, {216, 30, 110, 58}, {332, 30, 138, 58}};
++static const char *const sui_cbl_spot_name[5] = {"3.5 MHz dB", "14 MHz dB", "28 MHz dB", "50 MHz dB", "146 MHz dB"};
++#define SUI_SPOT_RECT(k) ((sui_rect_t){10 + (k) * 93, 208, 88, 50})
++#endif
++static const freq_t sui_cbl_spot[5] = {3500000, 14000000, 28000000, 50000000, 146000000};
++
++static float sui_loss_top(void) {
++  static const float tops[] = {1, 2, 5, 10, 20, 50};
++  for (int i = 0; i < 6; i++) if (sui_cbl.loss_max <= tops[i]) return tops[i];
++  return 100;
++}
++
++static void sui_render_cable(void) {
++  float top = sui_loss_top();
++  int n = sweep_points;
++  const int SW = SPI_BUFFER_SIZE / SUI_CP_H;
++  for (int sx = 0; sx < SUI_CP_W; sx += SW) {
++    int w = SUI_CP_W - sx < SW ? SUI_CP_W - sx : SW;
++    for (int x = 0; x < w; x++) {
++      int col = sx + x;
++      float t = (float)col * (n - 1) / (SUI_CP_W - 1);
++      int i = (int)t; if (i > n - 2) i = n - 2;
++      float l0 = sui_loss(i), l1 = sui_loss(i + 1), fr = t - i;
++      float la = l0 + (l1 - l0) * fr;
++      float t2 = (float)(col + 1) * (n - 1) / (SUI_CP_W - 1);
++      int j = (int)t2; if (j > n - 2) j = n - 2;
++      float lb = sui_loss(j) + (sui_loss(j + 1) - sui_loss(j)) * (t2 - j);
++      int ya = (int)(la / top * (SUI_CP_H - 1)), yb = (int)(lb / top * (SUI_CP_H - 1));
++      if (ya > SUI_CP_H - 1) ya = SUI_CP_H - 1;
++      if (ya < 0) ya = 0;
++      if (yb > SUI_CP_H - 1) yb = SUI_CP_H - 1;
++      if (yb < 0) yb = 0;
++      int t0 = ya < yb ? ya : yb, t1 = (ya < yb ? yb : ya) + 1;
++      // spot frequency columns get a faint vertical guide
++      bool guide = false;
++      for (int k = 0; k < 5; k++) {
++        int c = (int)((float)(sui_cbl_spot[k] - SUI_CBL_F0) / (SUI_CBL_F1 - SUI_CBL_F0) * (SUI_CP_W - 1));
++        if (c == col) guide = true;
++      }
++      for (int y = 0; y < SUI_CP_H; y++) {
++        pixel_t c = SUI_PANEL;                        // loss grows downward from 0 dB at the top
++        if (y == 0) c = SUI_BORDER;
++        else if (guide && (y & 2)) c = SUI_BORDER;
++        else if (y == (SUI_CP_H - 1) / 2 && ((col >> 2) & 1)) c = SUI_DIM;
++        if (sui_cbl.signal && y >= t0 && y <= t1) c = SUI_CYAN;
++        spi_buffer[y * w + x] = c;
++      }
++    }
++    lcd_bulk(SUI_CP_X + sx, SUI_CP_Y, w, SUI_CP_H);
++  }
++  char buf[16];
++  sui_fill(0, SUI_CP_Y - 2, SUI_CP_X, SUI_CP_H + 4, SUI_BG);
++  sui_text(6, SUI_CP_Y, "0", SUI_MUTED, SUI_BG, 1);
++  sui_fmt(buf, sizeof buf, top / 2, top < 2 ? 1 : 0, "");
++  sui_text(6, SUI_CP_Y + SUI_CP_H / 2 - 5, buf, SUI_MUTED, SUI_BG, 1);
++  sui_fmt(buf, sizeof buf, top, 0, "");
++  sui_text(6, SUI_CP_Y + SUI_CP_H - SUI_FH, buf, SUI_MUTED, SUI_BG, 1);
++  if (!sui_cbl.signal)
++    sui_text(SUI_CP_X + SUI_T(40, 6), SUI_CP_Y + SUI_CP_H / 2 - 8, SUI_T("No signal on CH1: connect the cable CH0 to CH1", "No signal on CH1: connect CH0 to CH1"), SUI_RED, SUI_PANEL, 1);
++}
++
++// Distance in a tile: metres large, feet small beside it when there is room
++static void sui_tile_metres(const sui_rect_t *r, const char *m, const char *ft) {
++  sui_text(r->x + SUI_TL_PAD, r->y + SUI_TL_VY2, m, SUI_ACCENT, SUI_PANEL, 2);
++  int x = r->x + SUI_TL_PAD + sui_text_width(m, 2) + SUI_T(8, 6);
++  if (x + sui_text_width(ft, 1) <= r->x + r->w - 4)
++    sui_text(x, r->y + SUI_TL_VY2 + SUI_FH - 1, ft, SUI_TEXT, SUI_PANEL, 1);
++}
++
++static void sui_draw_cable_values(void) {
++  char buf[24], v[16];
++  float len = sui_cbl.delay * 299792458.0f * sui_vf() / 100.0f;
++  bool ok = sui_cbl.signal && !sui_cbl.aliased && sui_cbl.delay > 0;
++  // Length tile: metres large, feet beside it
++  const sui_rect_t *r = &sui_cbl_tile[0];
++  if (sui_partial) sui_fill(r->x + 1, r->y + SUI_TL_FY, r->w - 2, r->h - SUI_TL_FY - 1, SUI_PANEL);
++  else { sui_frame(r, SUI_PANEL, SUI_BORDER, 1); sui_text(r->x + SUI_TL_PAD, r->y + SUI_TL_LY, "Length", SUI_MUTED, SUI_PANEL, 1); }
++  if (!ok) sui_text(r->x + SUI_TL_PAD, r->y + SUI_TL_VY2, sui_cbl.aliased ? "too long" : "--", SUI_TEXT, SUI_PANEL, 2);
++  else {
++    sui_fmt(buf, sizeof buf, len, len < 100.0f ? 2 : 1, " m");
++    sui_fmt(v, sizeof v, len * 3.28084f, 1, " ft");
++    sui_tile_metres(r, buf, v);
++  }
++  if (!ok) plot_printf(buf, sizeof buf, "--"); else sui_fmt(buf, sizeof buf, sui_cbl.delay * 1e9f, 1, "");
++  sui_draw_tile_value_r(&sui_cbl_tile[1], "Delay, ns", buf, SUI_TEXT);
++  if (sui_coax_sel < SUI_COAX_COUNT) plot_printf(buf, sizeof buf, "%s", sui_coax[sui_coax_sel].name);
++  else                               plot_printf(buf, sizeof buf, "Custom");
++  plot_printf(v, sizeof v, "Coax, VF 0.%02d", sui_vf());
++  sui_draw_tile_value_r(&sui_cbl_tile[2], v, buf, SUI_TEXT);
++  // Loss at ham spot frequencies
++  for (int k = 0; k < 5; k++) {
++    sui_rect_t c = SUI_SPOT_RECT(k);
++    int i = (int)((float)(sui_cbl_spot[k] - getFrequency(0)) / (getFrequency(sweep_points - 1) - getFrequency(0)) * (sweep_points - 1) + 0.5f);
++    if (i < 0) i = 0;
++    if (i >= sweep_points) i = sweep_points - 1;
++    if (!sui_cbl.signal) plot_printf(buf, sizeof buf, "--"); else sui_fmt(buf, sizeof buf, sui_loss(i), 2, "");
++    sui_draw_tile_value_r(&c, sui_cbl_spot_name[k], buf, SUI_TEXT);
++  }
++}
++
++// items: 0 back, 1 hold, 2 faults, 3 save, 4 coax tile
++#ifdef SUI_H
++static const sui_rect_t sui_cbl_btn[4] = {{4, 196, 44, 40}, {52, 196, 120, 40}, {176, 196, 140, 40}, {316, 196, SUI_SAVE_W(0), 40}};
++#else
++static const sui_rect_t sui_cbl_btn[4] = {{10, 264, 48, 48}, {64, 264, 110, 48}, {180, 264, 140, 48}, {326, 264, SUI_SAVE_W(144), 48}};
++#endif
++static void sui_coax_ring(bool on);
++
++static void sui_draw_cable_buttons(int pressed) {
++  sui_draw_result_buttons(pressed == 1 ? 1 : 0, true);   // back arrow only
++  sui_button(&sui_cbl_btn[1], (sweep_mode & SWEEP_ENABLE) ? "Hold" : "Run", false, pressed == 2, sui_focus == 1);
++  sui_button(&sui_cbl_btn[2], "Faults", false, pressed == 3, sui_focus == 2);
++  sui_button(&sui_cbl_btn[3], "Save S2P", false, pressed == 4, sui_focus == 3);
++  sui_coax_ring(sui_focus == 4 || pressed == 5);
++}
++
++static void sui_draw_cable(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_cable_analyze();
++  sui_draw_cable_values();
++  sui_render_cable();
++  char a[12], b[12];
++  sui_fmt_mhz(a, sizeof a, getFrequency(0)); sui_fmt_mhz(b, sizeof b, getFrequency(sweep_points - 1));
++  sui_text(SUI_CP_X, SUI_CP_Y + SUI_CP_H + 2, a, SUI_MUTED, SUI_BG, 1);
++  sui_text(SUI_CP_X + SUI_T(SUI_CP_W / 2 - 40, (SUI_CP_W - sui_text_width("Loss, dB (down)", 1)) / 2), SUI_CP_Y + SUI_CP_H + 2, "Loss, dB (down)", SUI_MUTED, SUI_BG, 1);
++  sui_text(SUI_CP_X + SUI_CP_W - sui_text_width(b, 1), SUI_CP_Y + SUI_CP_H + 2, b, SUI_MUTED, SUI_BG, 1);
++  sui_draw_cable_buttons(0);
++}
++
++// --- coax picker: items 0 back, 1..9 types, 10 minus, 11 custom, 12 plus ------
++#ifdef SUI_H
++static void sui_coax_rect(int i, sui_rect_t *r) {     // i = 0..8
++  r->x = 4 + (i % 3) * 106; r->y = 56 + (i / 3) * 42; r->w = 102; r->h = 38;
++}
++static const sui_rect_t sui_vf_minus = {4, 186, 52, 44}, sui_vf_custom_r = {60, 186, 200, 44}, sui_vf_plus = {264, 186, 52, 44};
++#else
++static void sui_coax_rect(int i, sui_rect_t *r) {     // i = 0..8
++  r->x = 10 + (i % 3) * 155; r->y = 84 + (i / 3) * 54; r->w = 150; r->h = 48;
++}
++static const sui_rect_t sui_vf_minus = {10, 246, 64, 48}, sui_vf_custom_r = {80, 246, 320, 48}, sui_vf_plus = {406, 246, 64, 48};
++#endif
++
++static void sui_draw_coax_item(int item, bool pressed) {
++  char buf[24];
++  if (item == 0) { sui_draw_back(pressed, false); return; }
++  if (item >= 1 && item <= SUI_COAX_COUNT) {
++    sui_rect_t r; sui_coax_rect(item - 1, &r);
++    bool sel = sui_coax_sel == item - 1, foc = sui_focus == item;
++    pixel_t fill = pressed ? SUI_BORDER : (sel ? SUI_ACC_BG : SUI_PANEL);
++    sui_frame(&r, fill, (foc || sel) ? SUI_ACCENT : SUI_BORDER, (foc || sel) ? 2 : 1);
++    int pad = LCD_WIDTH == 320 ? 6 : 10;
++    sui_text(r.x + pad, r.y + (LCD_WIDTH == 320 ? 3 : 5), sui_coax[item - 1].name, SUI_TEXT, fill, 2);
++    plot_printf(buf, sizeof buf, "VF 0.%02d", sui_coax[item - 1].vf);
++    sui_text(r.x + r.w - pad - sui_text_width(buf, 1), r.y + r.h - SUI_FH - 4, buf, SUI_MUTED, fill, 1);
++    return;
++  }
++  bool sel = sui_coax_sel == SUI_COAX_COUNT;
++  sui_button(&sui_vf_minus, "-", false, pressed && item == 10, sui_focus == 10);
++  sui_button(&sui_vf_plus,  "+", false, pressed && item == 12, sui_focus == 12);
++  pixel_t fill = (pressed && item == 11) ? SUI_BORDER : (sel ? SUI_ACC_BG : SUI_PANEL);
++  sui_frame(&sui_vf_custom_r, fill, (sel || sui_focus == 11) ? SUI_ACCENT : SUI_BORDER, (sel || sui_focus == 11) ? 2 : 1);
++  plot_printf(buf, sizeof buf, "Custom VF 0.%02d", sui_vf_custom);
++  sui_text(sui_vf_custom_r.x + (sui_vf_custom_r.w - sui_text_width(buf, 2)) / 2, sui_vf_custom_r.y + (sui_vf_custom_r.h - 2 * SUI_FH) / 2, buf, SUI_TEXT, fill, 2);
++}
++
++static void sui_draw_coax(void) {
++  sui_draw_header("Coax type", "velocity factor", false);
++  for (int i = 1; i <= SUI_COAX_COUNT + 1; i++) sui_draw_coax_item(i, false);
++}
++
++// --- missing THRU calibration ----------------------------------------------
++static void sui_draw_cable_warn_buttons(int pressed) {
++  sui_button(&sui_warn_btn[0], "Back", false, pressed == 1, sui_focus == 1);
++  sui_button(&sui_warn_btn[1], "Calibrate", true, pressed == 2, sui_focus == 2);
++}
++
++static void sui_draw_cable_warn(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_frame(&sui_warn_box, SUI_PANEL, SUI_RED, 1);
++  sui_text(SUI_WX, sui_warn_y[0], SUI_T("Cable tests need a THRU cal", "Cable needs a THRU cal"), SUI_TEXT, SUI_PANEL, 2);
++  sui_text(SUI_WX, sui_warn_y[1], "No saved calibration with THRU covers", SUI_MUTED, SUI_PANEL, 1);
++  sui_text(SUI_WX, sui_warn_y[2], SUI_T("0.5-200.5 MHz. The wizard sets that range", "2-202 MHz. The wizard sets that range"), SUI_MUTED, SUI_PANEL, 1);
++  char np[48]; plot_printf(np, sizeof np, "and %d points; THRU cannot be skipped.", SUI_CBL_POINTS);
++  sui_text(SUI_WX, sui_warn_y[3] - SUI_T(2, 0), np, SUI_MUTED, SUI_PANEL, 1);
++  sui_text(SUI_WX, sui_warn_y[4] + 4, "Have a short barrel or jumper ready.", SUI_DIM, SUI_PANEL, 1);
++  sui_draw_cable_warn_buttons(0);
++}
++
++static void sui_cable_start(void) {
++  int slot = sui_find_cable_cal();
++  if (slot >= 0) caldata_recall(slot);
++  sui_cable_sweep();
++  for (int t = 2; t < TRACES_MAX; t++) set_trace_enable(t, false);
++  set_trace_type(0, TRC_LOGMAG, 1);  set_trace_enable(0, true);
++  set_trace_type(1, TRC_SWR, 0);     set_trace_enable(1, true);
++  props_mode &= ~TD_MARKER_TRACK;
++  sui_band = SUI_BAND_CABLE;
++  sui_goto(SUI_CABLE);
++}
++
++static void sui_cable_leave(void) {
++  if (sui_prev_points) { set_sweep_points(sui_prev_points); sui_prev_points = 0; }
++  sui_goto(SUI_HOME);
++}
++
++//------------------------------------------------------------------------------
++// Fault location (checkpoint 5): time-domain reflection from CH0 S11 over the
++// cable sweep. 0.5 MHz steps give 2 us of unambiguous round-trip time.
++//------------------------------------------------------------------------------
++#ifdef SUI_H
++#define SUI_FP_X 22
++#define SUI_FP_Y 70
++#define SUI_FP_W 294
++#define SUI_FP_H 98
++#else
++#define SUI_FP_X 34
++#define SUI_FP_Y 96
++#define SUI_FP_W 436
++#define SUI_FP_H 120
++#endif
++static const uint16_t sui_ranges[] = {10, 25, 50, 100, 200};   // metres
++static uint8_t sui_range_idx = 2;
++static uint8_t sui_coax_return = SUI_CABLE;                    // screen the coax picker goes back to
++
++typedef struct { float dist; float mag; int8_t kind; int16_t col; } sui_event_t;   // kind: 2 open, 1 high Z, -1 low Z, -2 short
++static sui_event_t sui_ev[3];
++static uint8_t sui_ev_count;
++
++// Per-column |h| lives in the tail of spi_buffer (one pixel_t each); strips use the rest
++#define SUI_FP_COLS  ((pixel_t *)&spi_buffer[SPI_BUFFER_SIZE - SUI_FP_W])
++#define SUI_FP_STRIP ((SPI_BUFFER_SIZE - SUI_FP_W) / SUI_FP_H)
++
++static float sui_max_range(void) {    // one-way metres before the response wraps
++  int n = sweep_points;
++  float df = (float)(getFrequency(n - 1) - getFrequency(0)) / (n - 1);
++  return 299792458.0f * sui_vf() / 100.0f / (2.0f * df);
++}
++
++static float sui_range(void) {
++  float m = sui_max_range(), r = sui_ranges[sui_range_idx];
++  return r > m ? m : r;
++}
++
++// Lowpass impulse response of S11 at round-trip time t (needs the harmonic grid f_i = (i+1) df).
++// The spectrum is mirrored to negative frequencies (real response) with a DC term extrapolated
++// from the first two points, then tapered to zero at the top: a reflection Gamma at t gives h = Gamma,
++// positive for an open, negative for a short, without the long skirts of a one-sided transform.
++static float sui_tdr_eval(float t) {
++  int n = sweep_points;
++  float f0 = getFrequency(0), df = (float)(getFrequency(n - 1) - getFrequency(0)) / (n - 1);
++  float a0 = f0 * t, as = df * t;
++  a0 -= (int)a0; as -= (int)as;              // keep angles in turns, small
++  float ps, pc, rs, rc;
++  vna_sincosf(a0, &ps, &pc);
++  vna_sincosf(as, &rs, &rc);
++  float dc = 2.0f * measured[0][0][0] - measured[0][1][0];
++  float sr = 0, ws = 0, inv_n = 1.0f / n;
++  for (int i = 0; i < n; i++) {
++    float x = (i + 1) * inv_n, w = (1.0f - x * x); w *= w;   // taper to zero at the top frequency
++    sr += w * (measured[0][i][0] * pc - measured[0][i][1] * ps);
++    ws += w;
++    float npc = pc * rc - ps * rs;             // advance the phasor by one frequency step
++    ps = ps * rc + pc * rs; pc = npc;
++  }
++  return (dc + 2.0f * sr) / (1.0f + 2.0f * ws);
++}
++
++static float sui_col_time(float col) {      // column -> round-trip seconds
++  float d = sui_range() * col / (SUI_FP_W - 1);
++  return 2.0f * d / (299792458.0f * sui_vf() / 100.0f);
++}
++
++static void sui_fault_analyze(void) {
++  pixel_t *mag = SUI_FP_COLS;
++  for (int c = 0; c < SUI_FP_W; c++) {
++    float h = sui_tdr_eval(sui_col_time(c));
++    float m = h < 0 ? -h : h;
++    mag[c] = m >= 1.0f ? 65535 : (pixel_t)(m * 65535.0f);
++  }
++  // Events: local maxima above -30 dB, at least 6 columns apart, largest three
++  sui_ev_count = 0;
++  const pixel_t floor_ = (pixel_t)(0.0316f * 65535.0f);
++  for (int c = 2; c < SUI_FP_W - 1; c++) {
++    pixel_t v = mag[c];
++    if (v < floor_) continue;
++    bool peak = true;
++    for (int k = -4; k <= 4 && peak; k++) {
++      int j = c + k;
++      if (k == 0 || j < 0 || j >= SUI_FP_W) continue;
++      if (mag[j] > v || (k < 0 && mag[j] == v)) peak = false;
++    }
++    if (!peak) continue;
++    // Window sidelobes sit close to a big reflection and 20+ dB below it: skip those
++    int k15 = (int)(1.5f * (SUI_FP_W - 1) / sui_range()) + 1;
++    for (int j = c - k15; j <= c + k15 && peak; j++)
++      if (j >= 0 && j < SUI_FP_W && mag[j] / 10 > v) peak = false;
++    if (!peak) continue;
++    // insert into top three by magnitude
++    int pos = sui_ev_count;
++    while (pos > 0 && sui_ev[pos - 1].mag < v) pos--;
++    if (pos >= 3) continue;
++    for (int k = (sui_ev_count < 3 ? sui_ev_count : 2); k > pos; k--) sui_ev[k] = sui_ev[k - 1];
++    sui_ev[pos].col = c; sui_ev[pos].mag = v;
++    if (sui_ev_count < 3) sui_ev_count++;
++  }
++  // Refine each event: parabolic peak, then classify by the sign of Gamma there
++  for (int e = 0; e < sui_ev_count; e++) {
++    int c = sui_ev[e].col;
++    float a = mag[c - 1], b = mag[c], d = mag[c + 1], den = a - 2 * b + d;
++    float off = den < 0 ? 0.5f * (a - d) / den : 0;
++    float fc = c + off, h = sui_tdr_eval(sui_col_time(fc));
++    float m = h < 0 ? -h : h;
++    sui_ev[e].mag = m;
++    sui_ev[e].dist = sui_range() * fc / (SUI_FP_W - 1);
++    // |Gamma| above 0.3 (RL under 10 dB) reads as an open or short; smaller ones as a high or low impedance bump
++    sui_ev[e].kind = (h > 0 ? 1 : -1) * (m > 0.3f ? 2 : 1);
++  }
++}
++
++static int sui_db_y(pixel_t v) {             // 0 dB at the top, -40 dB at the bottom
++  if (v == 0) return SUI_FP_H - 1;
++  float m = v / 65535.0f, db = vna_log10f_x_10(m * m);
++  int y = (int)(-db / 40.0f * (SUI_FP_H - 1));
++  return y < 0 ? 0 : (y > SUI_FP_H - 1 ? SUI_FP_H - 1 : y);
++}
++
++static void sui_render_fault(void) {
++  pixel_t *mag = SUI_FP_COLS;
++  const int SW = SUI_FP_STRIP;
++  for (int sx = 0; sx < SUI_FP_W; sx += SW) {
++    int w = SUI_FP_W - sx < SW ? SUI_FP_W - sx : SW;
++    for (int x = 0; x < w; x++) {
++      int col = sx + x;
++      int ya = sui_db_y(mag[col]), yb = col + 1 < SUI_FP_W ? sui_db_y(mag[col + 1]) : ya;
++      int t0 = ya < yb ? ya : yb, t1 = (ya < yb ? yb : ya) + 1;
++      bool ev = false;
++      for (int e = 0; e < sui_ev_count; e++) if (sui_ev[e].col == col) ev = true;
++      for (int y = 0; y < SUI_FP_H; y++) {
++        pixel_t c = SUI_PANEL;
++        if (y == SUI_FP_H - 1) c = SUI_BORDER;
++        else if ((y == (SUI_FP_H - 1) / 4 || y == (SUI_FP_H - 1) / 2 || y == 3 * (SUI_FP_H - 1) / 4) && ((col >> 2) & 1)) c = SUI_BORDER;
++        if (col % (SUI_FP_W / 5) == 0 && (y & 2)) c = SUI_BORDER;
++        if (ev && y < t0 && (y & 1)) c = SUI_TEXT;        // dotted marker line down to the event
++        if (y >= t0 && y <= t1) c = SUI_ACCENT;
++        spi_buffer[y * w + x] = c;
++      }
++    }
++    lcd_bulk(SUI_FP_X + sx, SUI_FP_Y, w, SUI_FP_H);
++  }
++  // axes
++  char buf[16];
++  sui_fill(0, SUI_FP_Y - 2, SUI_FP_X, SUI_FP_H + 4, SUI_BG);
++  sui_text(6, SUI_FP_Y, "0", SUI_MUTED, SUI_BG, 1);
++  sui_text(2, SUI_FP_Y + (SUI_FP_H - 1) / 2 - 5, "-20", SUI_MUTED, SUI_BG, 1);
++  sui_text(2, SUI_FP_Y + SUI_FP_H - SUI_FH, "-40", SUI_MUTED, SUI_BG, 1);
++  sui_fill(SUI_FP_X - 8, SUI_FP_Y + SUI_FP_H + 1, LCD_WIDTH - SUI_FP_X + 8 < SUI_FP_W + 16 ? LCD_WIDTH - SUI_FP_X + 8 : SUI_FP_W + 16, 13, SUI_BG);
++  for (int k = 0; k <= 5; k++) {
++    sui_fmt(buf, sizeof buf, sui_range() * k / 5, sui_range() < 20 ? 1 : 0, k == 5 ? " m" : "");
++    int x = SUI_FP_X + k * (SUI_FP_W / 5);
++    if (k == 5) x = SUI_FP_X + SUI_FP_W - sui_text_width(buf, 1);
++    else if (k) x -= sui_text_width(buf, 1) / 2;
++    sui_text(x, SUI_FP_Y + SUI_FP_H + 3, buf, SUI_MUTED, SUI_BG, 1);
++  }
++  // event labels over the plot, numbered by size
++  for (int e = 0; e < sui_ev_count; e++) {
++    sui_fmt(buf, sizeof buf, sui_ev[e].dist, sui_ev[e].dist < 100 ? 1 : 0, " m");
++    int x = SUI_FP_X + sui_ev[e].col + 4, y = SUI_FP_Y + 4 + e * 13;
++    if (x + sui_text_width(buf, 1) > SUI_FP_X + SUI_FP_W - 2) x = SUI_FP_X + sui_ev[e].col - 4 - sui_text_width(buf, 1);
++    sui_text(x, y, buf, SUI_TEXT, SUI_PANEL, 1);
++  }
++  if (sui_ev_count == 0)
++    sui_text(SUI_FP_X + SUI_T(60, 14), SUI_FP_Y + SUI_FP_H / 2 - 10, "No reflection above -30 dB in this range", SUI_MUTED, SUI_PANEL, 1);
++}
++
++static const char *sui_kind_name(int k) { return k == 2 ? "open" : k == 1 ? "high Z" : k == -1 ? "low Z" : "short"; }
++
++static void sui_draw_fault_values(void) {
++  char buf[24], v[16];
++  const sui_rect_t *r = &sui_cbl_tile[0];
++  if (sui_partial) sui_fill(r->x + 2, r->y + 2, r->w - 4, r->h - 4, SUI_PANEL);
++  else sui_frame(r, SUI_PANEL, SUI_BORDER, 1);
++  if (sui_ev_count == 0) {
++    sui_text(r->x + SUI_TL_PAD, r->y + SUI_TL_LY, "Largest", SUI_MUTED, SUI_PANEL, 1);
++    sui_text(r->x + SUI_TL_PAD, r->y + SUI_TL_VY2, "--", SUI_TEXT, SUI_PANEL, 2);
++  } else {
++    plot_printf(buf, sizeof buf, "Largest: %s", sui_kind_name(sui_ev[0].kind));
++    sui_text(r->x + SUI_TL_PAD, r->y + SUI_TL_LY, buf, SUI_MUTED, SUI_PANEL, 1);
++    sui_fmt(buf, sizeof buf, sui_ev[0].dist, sui_ev[0].dist < 100 ? 2 : 1, " m");
++    sui_fmt(v, sizeof v, sui_ev[0].dist * 3.28084f, 1, " ft");
++    sui_tile_metres(r, buf, v);
++  }
++  if (sui_ev_count == 0) plot_printf(buf, sizeof buf, "--");
++  else sui_fmt(buf, sizeof buf, -vna_log10f_x_10(sui_ev[0].mag * sui_ev[0].mag), 1, "");
++  sui_draw_tile_value_r(&sui_cbl_tile[1], SUI_T("Return loss, dB", "RL, dB"), buf, SUI_TEXT);
++  if (sui_coax_sel < SUI_COAX_COUNT) plot_printf(buf, sizeof buf, "%s", sui_coax[sui_coax_sel].name);
++  else                               plot_printf(buf, sizeof buf, "Custom");
++  plot_printf(v, sizeof v, "Coax, VF 0.%02d", sui_vf());
++  sui_draw_tile_value_r(&sui_cbl_tile[2], v, buf, SUI_TEXT);
++  // other events, one line under the plot
++#ifdef SUI_H
++  const int ay = SUI_FP_Y + SUI_FP_H + 14;     // "Also" line, under the distance labels
++  sui_fill(4, ay - 1, 312, SUI_FH + 2, SUI_BG);
++#else
++  const int ay = 238;
++  sui_fill(10, 232, 460, 24, SUI_BG);
++#endif
++  if (sui_ev_count > 1) {
++    char line[64]; int len = plot_printf(line, sizeof line, "Also:");
++    for (int e = 1; e < sui_ev_count; e++) {
++      sui_fmt(v, sizeof v, sui_ev[e].dist, sui_ev[e].dist < 100 ? 1 : 0, " m");
++      len += plot_printf(line + len, sizeof line - len, "  %s %s", v, sui_kind_name(sui_ev[e].kind));
++      sui_fmt(v, sizeof v, -vna_log10f_x_10(sui_ev[e].mag * sui_ev[e].mag), 0, " dB");
++      len += plot_printf(line + len, sizeof line - len, " %s", v);
++    }
++    sui_text(SUI_T(10, 6), ay, line, SUI_MUTED, SUI_BG, 1);
++  } else
++    sui_text(SUI_T(10, 6), ay, SUI_T("CH0 only. Leave the far end open to see where the cable ends.", "CH0 only. Leave the far end open."), SUI_DIM, SUI_BG, 1);
++}
++
++// items: 0 back, 1 range, 2 hold, 3 save, 4 coax tile
++#ifdef SUI_H
++static const sui_rect_t sui_flt_btn[4] = {{4, 196, 44, 40}, {52, 196, 150, 40}, {206, 196, 110, 40}, {316, 196, SUI_SAVE_W(0), 40}};
++#else
++static const sui_rect_t sui_flt_btn[4] = {{10, 264, 48, 48}, {64, 264, 150, 48}, {220, 264, 100, 48}, {326, 264, SUI_SAVE_W(144), 48}};
++#endif
++
++static void sui_coax_ring(bool on) {
++  const sui_rect_t *r = &sui_cbl_tile[2];
++  pixel_t c = on ? SUI_ACCENT : SUI_BORDER, in = on ? SUI_ACCENT : SUI_PANEL;
++  sui_fill(r->x, r->y, r->w, 1, c); sui_fill(r->x, r->y + r->h - 1, r->w, 1, c);
++  sui_fill(r->x, r->y, 1, r->h, c); sui_fill(r->x + r->w - 1, r->y, 1, r->h, c);
++  sui_fill(r->x + 1, r->y + 1, r->w - 2, 1, in); sui_fill(r->x + 1, r->y + r->h - 2, r->w - 2, 1, in);
++  sui_fill(r->x + 1, r->y + 1, 1, r->h - 2, in); sui_fill(r->x + r->w - 2, r->y + 1, 1, r->h - 2, in);
++}
++
++static void sui_draw_fault_buttons(int pressed) {
++  char buf[16];
++  sui_draw_result_buttons(pressed == 1 ? 1 : 0, true);
++  plot_printf(buf, sizeof buf, "Range %d m", (int)(sui_range() + 0.5f));
++  sui_button(&sui_flt_btn[1], buf, false, pressed == 2, sui_focus == 1);
++  sui_button(&sui_flt_btn[2], (sweep_mode & SWEEP_ENABLE) ? "Hold" : "Run", false, pressed == 3, sui_focus == 2);
++  sui_button(&sui_flt_btn[3], "Save S1P", false, pressed == 4, sui_focus == 3);
++  sui_coax_ring(sui_focus == 4 || pressed == 5);
++}
++
++static void sui_draw_fault(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_fault_analyze();
++  sui_draw_fault_values();
++  sui_render_fault();
++  sui_draw_fault_buttons(0);
++}
++
++//------------------------------------------------------------------------------
++// Insertion loss (S21) and R + jX (S11) views (checkpoint 6)
++//------------------------------------------------------------------------------
++#ifdef SUI_H
++static const sui_rect_t sui_xy_plot = {26, 70, 290, 110};
++#else
++static const sui_rect_t sui_xy_plot = {34, 96, 436, 140};
++#endif
++static uint8_t sui_kp_stage;                 // custom range entry: 0 none, 1 start, 2 stop
++
++// Range being measured: the band itself, or the custom start/stop
++static void sui_target_range(freq_t *lo, freq_t *hi) {
++  if (sui_band >= 0) { *lo = sui_bands[sui_band].lo; *hi = sui_bands[sui_band].hi; }
++  else if (sui_band == SUI_BAND_HF) { *lo = 1800000U; *hi = 30000000U; }
++  else if (sui_cust_hi > sui_cust_lo) { *lo = sui_cust_lo; *hi = sui_cust_hi; }
++  else { *lo = get_sweep_frequency(ST_START); *hi = get_sweep_frequency(ST_STOP); }
++}
++
++// Fractional point index of a plot column
++static float sui_col_index(int col, int w) { return (float)col * (sweep_points - 1) / (w - 1); }
++
++// Generic strip plot: up to two traces given as y per column (-1 = none), optional dashed
++// level line, solid zero line, marker column and a highlighted bar
++typedef int (*sui_ycol_t)(int col, int k);
++static bool sui_plot_wrap;      // phase view: a jump of over half the plot height is a wrap, not a line
++static int  sui_plot_dash2 = -1; // optional second dashed level line
++static void sui_render_plot(const sui_rect_t *pr, int ntr, const pixel_t *tc, sui_ycol_t fy,
++                            int dash_y, int zero_y, int mk_col, int bar_y, int bar_a, int bar_b) {
++  const int SW = SPI_BUFFER_SIZE / pr->h;
++  for (int sx = 0; sx < pr->w; sx += SW) {
++    int w = pr->w - sx < SW ? pr->w - sx : SW;
++    for (int x = 0; x < w; x++) {
++      int col = sx + x, t0[2], t1[2];
++      for (int k = 0; k < ntr; k++) {
++        int ya = fy(col, k), yb = col + 1 < pr->w ? fy(col + 1, k) : ya;
++        if (ya < 0) { t0[k] = 1; t1[k] = 0; continue; }
++        if (yb < 0) yb = ya;
++        if (sui_plot_wrap && (ya - yb > pr->h / 2 || yb - ya > pr->h / 2)) yb = ya;
++        t0[k] = ya < yb ? ya : yb; t1[k] = (ya < yb ? yb : ya) + 1;
++      }
++      for (int y = 0; y < pr->h; y++) {
++        pixel_t c = SUI_PANEL;
++        if (y == pr->h - 1 || y == zero_y) c = SUI_BORDER;
++        else if ((y == dash_y || y == sui_plot_dash2) && ((col >> 2) & 1)) c = SUI_DIM;
++        if (bar_a >= 0 && col >= bar_a && col <= bar_b && y >= bar_y - 1 && y <= bar_y + 1) c = SUI_CYAN;
++        if (col == mk_col && (y & 1)) c = SUI_TEXT;
++        for (int k = ntr - 1; k >= 0; k--) if (y >= t0[k] && y <= t1[k]) c = tc[k];
++        spi_buffer[y * w + x] = c;
++      }
++    }
++    lcd_bulk(pr->x + sx, pr->y, w, pr->h);
++  }
++}
++
++static void sui_plot_freq_axis(const sui_rect_t *pr) {
++  char buf[16];
++  sui_fill(pr->x - 8, pr->y + pr->h + 1, pr->w + 8, 13, SUI_BG);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(0));
++  sui_text(pr->x, pr->y + pr->h + 3, buf, SUI_MUTED, SUI_BG, 1);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(sweep_points - 1));
++  sui_text(pr->x + pr->w - sui_text_width(buf, 1), pr->y + pr->h + 3, buf, SUI_MUTED, SUI_BG, 1);
++}
++
++static void sui_plot_marker_label(const sui_rect_t *pr, int mk_col) {
++  char buf[16];
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(sui_mk));
++  int x = pr->x + mk_col + 4;
++  if (x + sui_text_width(buf, 1) > pr->x + pr->w - 2) x = pr->x + mk_col - 4 - sui_text_width(buf, 1);
++  sui_text(x, pr->y + 4, buf, SUI_TEXT, SUI_PANEL, 1);
++}
++
++static int sui_mk_col(const sui_rect_t *pr) { return (int)((float)sui_mk * (pr->w - 1) / (sweep_points - 1) + 0.5f); }
++
++// --- insertion loss ---------------------------------------------------------
++typedef struct { int best; float min_loss, bw_lo, bw_hi; bool lo_open, hi_open; float top; } sui_il_t;
++static sui_il_t sui_il;
++
++static float sui_il_top(float worst) {
++  static const float tops[] = {1, 3, 10, 20, 40, 60, 80};
++  for (int i = 0; i < 7; i++) if (worst <= tops[i]) return tops[i];
++  return 100;
++}
++
++static void sui_il_analyze(void) {
++  int n = sweep_points; float worst = 0;
++  sui_il.best = 0; sui_il.min_loss = sui_loss(0);
++  for (int i = 0; i < n; i++) {
++    float l = sui_loss(i);
++    if (l < sui_il.min_loss) { sui_il.min_loss = l; sui_il.best = i; }
++    if (l > worst) worst = l;
++  }
++  sui_il.top = sui_il_top(worst);
++  // -3 dB bandwidth around the lowest-loss point
++  float lim = sui_il.min_loss + 3.0f;
++  int i = sui_il.best;
++  while (i > 0 && sui_loss(i - 1) <= lim) i--;
++  sui_il.lo_open = (i == 0);
++  if (i == 0) sui_il.bw_lo = getFrequency(0);
++  else { float a = sui_loss(i - 1), b = sui_loss(i), t = (a == b) ? 0 : (lim - a) / (b - a);
++         sui_il.bw_lo = getFrequency(i - 1) + t * ((float)getFrequency(i) - (float)getFrequency(i - 1)); }
++  i = sui_il.best;
++  while (i < n - 1 && sui_loss(i + 1) <= lim) i++;
++  sui_il.hi_open = (i == n - 1);
++  if (i == n - 1) sui_il.bw_hi = getFrequency(n - 1);
++  else { float a = sui_loss(i), b = sui_loss(i + 1), t = (a == b) ? 0 : (lim - a) / (b - a);
++         sui_il.bw_hi = getFrequency(i) + t * ((float)getFrequency(i + 1) - (float)getFrequency(i)); }
++}
++
++static int sui_il_y(float l) {
++  int y = (int)(l / sui_il.top * (sui_xy_plot.h - 1) + 0.5f);
++  return y < 0 ? 0 : (y > sui_xy_plot.h - 1 ? sui_xy_plot.h - 1 : y);
++}
++
++static int sui_il_col(int col, int k) {
++  (void)k;
++  float t = sui_col_index(col, sui_xy_plot.w);
++  int i = (int)t; if (i > sweep_points - 2) i = sweep_points - 2;
++  float f = t - i;
++  return sui_il_y(sui_loss(i) * (1 - f) + sui_loss(i + 1) * f);
++}
++
++static void sui_render_il(void) {
++  const sui_rect_t *pr = &sui_xy_plot;
++  const pixel_t tc[1] = {SUI_CYAN};
++  int bar_a = -1, bar_b = -1;
++  float f0 = getFrequency(0), f1 = getFrequency(sweep_points - 1);
++  if (f1 > f0) { bar_a = (int)((sui_il.bw_lo - f0) / (f1 - f0) * (pr->w - 1)); bar_b = (int)((sui_il.bw_hi - f0) / (f1 - f0) * (pr->w - 1)); }
++  int mk = sui_mk_col(pr);
++  sui_render_plot(pr, 1, tc, sui_il_col, sui_il_y(sui_il.top / 2), -1, mk, sui_il_y(sui_il.min_loss + 3.0f), bar_a, bar_b);
++  char buf[16];
++  sui_fill(0, pr->y - 2, pr->x, pr->h + 4, SUI_BG);
++  sui_text(6, pr->y, "0", SUI_MUTED, SUI_BG, 1);
++  sui_fmt(buf, sizeof buf, sui_il.top / 2, sui_il.top < 3 ? 1 : 0, "");
++  sui_text(4, pr->y + sui_il_y(sui_il.top / 2) - 5, buf, SUI_MUTED, SUI_BG, 1);
++  sui_fmt(buf, sizeof buf, sui_il.top, 0, "");
++  sui_text(4, pr->y + pr->h - SUI_FH, buf, SUI_MUTED, SUI_BG, 1);
++  sui_plot_freq_axis(pr);
++  sui_plot_marker_label(pr, mk);
++}
++
++static void sui_draw_il_values(void) {
++  char buf[24], v[16];
++  sui_fmt(buf, sizeof buf, sui_il.min_loss, sui_il.min_loss < 10 ? 2 : 1, "");
++  sui_draw_tile_value(0, SUI_T("Min loss, dB", "Min, dB"), buf, SUI_ACCENT);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(sui_il.best));
++  sui_draw_tile_value(1, "At, MHz", buf, SUI_TEXT);
++  float bw = sui_il.bw_hi - sui_il.bw_lo;
++  if (bw < 1e6f) sui_fmt(v, sizeof v, bw * 1e-3f, 0, ""); else sui_fmt(v, sizeof v, bw * 1e-6f, 2, "M");
++  plot_printf(buf, sizeof buf, "%s%s", (sui_il.lo_open || sui_il.hi_open) ? ">" : "", v);
++  sui_draw_tile_value(2, SUI_T("3 dB BW, kHz", "3dB, kHz"), buf, SUI_TEXT);
++  sui_fmt(buf, sizeof buf, sui_loss(sui_mk), sui_loss(sui_mk) < 10 ? 2 : 1, "");
++  sui_draw_tile_value(3, SUI_T("At marker, dB", "Marker, dB"), buf, SUI_TEXT);
++}
++
++// --- R + jX -----------------------------------------------------------------
++static float sui_rx_scale;
++
++static void sui_rx_analyze(void) {
++  static const float sc[] = {10, 25, 50, 100, 250, 500, 1000};
++  float m = 0;
++  for (int i = 0; i < sweep_points; i++) {
++    float r, x; sui_impedance(i, &r, &x);
++    if (r > m) m = r;
++    if (x > m) m = x;
++    if (-x > m) m = -x;
++  }
++  sui_rx_scale = 1000;
++  for (int k = 0; k < 7; k++) if (m <= sc[k]) { sui_rx_scale = sc[k]; break; }
++}
++
++static int sui_rx_y(float v) {
++  float h2 = (sui_xy_plot.h - 1) / 2.0f;
++  int y = (int)(h2 - v / sui_rx_scale * h2 + 0.5f);
++  return y < 0 ? 0 : (y > sui_xy_plot.h - 1 ? sui_xy_plot.h - 1 : y);
++}
++
++static int sui_rx_col(int col, int k) {
++  float t = sui_col_index(col, sui_xy_plot.w);
++  int i = (int)t; if (i > sweep_points - 2) i = sweep_points - 2;
++  float f = t - i, r0, x0, r1, x1;
++  sui_impedance(i, &r0, &x0); sui_impedance(i + 1, &r1, &x1);
++  return sui_rx_y(k == 0 ? r0 * (1 - f) + r1 * f : x0 * (1 - f) + x1 * f);
++}
++
++static void sui_render_rx(void) {
++  const sui_rect_t *pr = &sui_xy_plot;
++  const pixel_t tc[2] = {SUI_ACCENT, SUI_CYAN};
++  int mk = sui_mk_col(pr);
++  sui_render_plot(pr, 2, tc, sui_rx_col, -1, sui_rx_y(0), mk, 0, -1, -1);
++  char buf[16];
++  sui_fill(0, pr->y - 2, pr->x, pr->h + 4, SUI_BG);
++  int sc = (int)sui_rx_scale;
++  if (LCD_WIDTH == 320 && sc >= 1000) plot_printf(buf, sizeof buf, "%dk", sc / 1000);   // keep labels in the margin
++  else plot_printf(buf, sizeof buf, "%d", sc);
++  sui_text(LCD_WIDTH == 320 ? 1 : 2, pr->y, buf, SUI_MUTED, SUI_BG, 1);
++  sui_text(6, pr->y + sui_rx_y(0) - 5, "0", SUI_MUTED, SUI_BG, 1);
++  if (LCD_WIDTH == 320 && sc >= 1000) plot_printf(buf, sizeof buf, "-%dk", sc / 1000);
++  else plot_printf(buf, sizeof buf, "-%d", sc);
++  sui_text(LCD_WIDTH == 320 ? 1 : 2, pr->y + pr->h - SUI_FH, buf, SUI_MUTED, SUI_BG, 1);
++  sui_plot_freq_axis(pr);
++  sui_plot_marker_label(pr, mk);
++  // legend
++  sui_text(pr->x + 6, pr->y + pr->h - 14, "R", SUI_ACCENT, SUI_PANEL, 1);
++  sui_text(pr->x + 18, pr->y + pr->h - 14, "X", SUI_CYAN, SUI_PANEL, 1);
++}
++
++static void sui_draw_rx_values(void) {
++  char buf[24];
++  float r, x; sui_impedance(sui_mk, &r, &x);
++  sui_fmt(buf, sizeof buf, r, r < 100 ? 1 : 0, "");
++  sui_draw_tile_value(0, SUI_T("R, ohm", "R"), buf, SUI_ACCENT);
++  sui_fmt(buf, sizeof buf, x, (x > -100 && x < 100) ? 1 : 0, "");
++  if (x >= 0) { char t[24]; plot_printf(t, sizeof t, "+%s", buf); plot_printf(buf, sizeof buf, "%s", t); }
++  sui_draw_tile_value(1, SUI_T("jX, ohm", "jX"), buf, SUI_CYAN);
++  float w = 2.0f * VNA_PI * getFrequency(sui_mk);
++  const char *lbl = "Reactance";
++  if (x > 0.5f)       { float L = x / w;           lbl = "Series L"; if (L < 1e-6f) sui_fmt(buf, sizeof buf, L * 1e9f, 0, "nH"); else sui_fmt(buf, sizeof buf, L * 1e6f, 2, "uH"); }
++  else if (x < -0.5f) { float C = -1.0f / (w * x); lbl = "Series C"; if (C < 1e-9f) sui_fmt(buf, sizeof buf, C * 1e12f, 0, "pF"); else sui_fmt(buf, sizeof buf, C * 1e9f, 2, "nF"); }
++  else plot_printf(buf, sizeof buf, "~0");
++  if (sui_partial) {               // label changes with the sign of X: repaint the whole tile
++    sui_partial = false; sui_draw_tile_value(2, lbl, buf, SUI_TEXT); sui_partial = true;
++  } else sui_draw_tile_value(2, lbl, buf, SUI_TEXT);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(sui_mk));
++  sui_draw_tile_value(3, SUI_T("Marker, MHz", "Marker"), buf, SUI_TEXT);
++}
++
++// Next X = 0 crossing after the marker (wraps); stays put if there is none.
++// X has the sign of Im(Gamma), so the test runs on Im(Gamma): it also finds the phase
++// 0 / 180 crossings, and picks the nearer point well at steep high-Z resonances.
++static void sui_rx_next_zero(void) {
++  int n = sweep_points;
++  for (int s = 1; s < n; s++) {
++    int i = (sui_mk + s) % n, j = (i + 1) % n;
++    if (j == 0) continue;
++    float x0 = measured[0][i][1], x1 = measured[0][j][1];
++    if ((x0 <= 0 && x1 > 0) || (x0 >= 0 && x1 < 0)) { sui_mk = (x0 < 0 ? -x0 : x0) < (x1 < 0 ? -x1 : x1) ? i : j; return; }
++  }
++}
++
++// --- S11 phase view (R + jX screen, Phase button) ----------------------------
++// X = 0 is the same as Im(Gamma) = 0, so "0 / 180" reuses sui_rx_next_zero.
++static bool sui_rx_phase;
++
++static int sui_ph_y(float deg) {
++  int y = (int)((180.0f - deg) / 360.0f * (sui_xy_plot.h - 1) + 0.5f);
++  return y < 0 ? 0 : (y > sui_xy_plot.h - 1 ? sui_xy_plot.h - 1 : y);
++}
++
++static int sui_ph_col(int col, int k) {
++  (void)k;
++  float t = sui_col_index(col, sui_xy_plot.w);
++  int i = (int)t; if (i > sweep_points - 2) i = sweep_points - 2;
++  float f = t - i;
++  float re = measured[0][i][0] * (1 - f) + measured[0][i + 1][0] * f;
++  float im = measured[0][i][1] * (1 - f) + measured[0][i + 1][1] * f;
++  return sui_ph_y(vna_atan2f_deg(im, re));
++}
++
++static void sui_render_phase(void) {
++  const sui_rect_t *pr = &sui_xy_plot;
++  const pixel_t tc[1] = {SUI_ACCENT};
++  int mk = sui_mk_col(pr);
++  sui_plot_wrap = true; sui_plot_dash2 = sui_ph_y(-90);
++  sui_render_plot(pr, 1, tc, sui_ph_col, sui_ph_y(90), sui_ph_y(0), mk, 0, -1, -1);
++  sui_plot_wrap = false; sui_plot_dash2 = -1;
++  sui_fill(0, pr->y - 2, pr->x, pr->h + 4, SUI_BG);
++  sui_text(4, pr->y, "180", SUI_MUTED, SUI_BG, 1);
++  sui_text(6, pr->y + sui_ph_y(0) - 5, "0", SUI_MUTED, SUI_BG, 1);
++  sui_text(LCD_WIDTH == 320 ? 1 : 2, pr->y + pr->h - SUI_FH, "-180", SUI_MUTED, SUI_BG, 1);
++  sui_plot_freq_axis(pr);
++  // half labels at the right end; the marker label is drawn last so it wins any overlap
++  sui_text(pr->x + pr->w - 6 - sui_text_width("inductive", 1), pr->y + 4, "inductive", SUI_MUTED, SUI_PANEL, 1);
++  sui_text(pr->x + pr->w - 6 - sui_text_width("capacitive", 1), pr->y + pr->h - 14, "capacitive", SUI_MUTED, SUI_PANEL, 1);
++  sui_plot_marker_label(pr, mk);
++}
++
++static void sui_draw_phase_values(void) {
++  char buf[24];
++  float re = measured[0][sui_mk][0], im = measured[0][sui_mk][1];
++  float ph = vna_atan2f_deg(im, re), g = vna_sqrtf(re * re + im * im);
++  sui_fmt(buf, sizeof buf, ph, SUI_T(1, 0), "");   // whole degrees on the H so -177 fits the tile
++  sui_draw_tile_value(0, SUI_T("Phase, deg", "Phase"), buf, SUI_ACCENT);
++  sui_fmt(buf, sizeof buf, g, 3, "");
++  sui_draw_tile_value(1, SUI_T("Refl. coeff", "Refl"), buf, SUI_TEXT);
++  const char *look;
++  if (g < 0.1f)                      look = "matched";
++  else if (ph > -20.0f && ph < 20.0f) look = "open";
++  else if (ph > 160.0f || ph < -160.0f) look = "short";
++  else look = ph > 0 ? "inductive" : "capacitive";
++  sui_draw_tile_value(2, SUI_T("Looks like", "Looks"), look, SUI_TEXT);
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(sui_mk));
++  sui_draw_tile_value(3, SUI_T("Marker, MHz", "Marker"), buf, SUI_TEXT);
++}
++
++// --- shared screen parts: items 0 back, 1 marker left, 2 marker right, 3 hold / X=0, 4 save
++#ifdef SUI_H
++static const sui_rect_t sui_xy_btn[5] = {{4, 196, 44, 40}, {52, 196, 52, 40}, {108, 196, 52, 40}, {164, 196, 152, 40}, {316, 196, SUI_SAVE_W(0), 40}};
++#else
++static const sui_rect_t sui_xy_btn[5] = {{10, 264, 48, 48}, {64, 264, 60, 48}, {130, 264, 60, 48}, {196, 264, 100, 48}, {302, 264, SUI_SAVE_W(168), 48}};
++#endif
++// R + jX: 0 back, 1 left, 2 right, 3 view (Phase / R + jX), 4 X = 0 or 0 / 180, 5 save
++#ifdef SUI_H
++static const sui_rect_t sui_rx_btn[6] = {{4, 196, 44, 40}, {52, 196, 44, 40}, {100, 196, 44, 40}, {148, 196, 84, 40}, {236, 196, 80, 40}, {316, 196, SUI_SAVE_W(0), 40}};
++#else
++static const sui_rect_t sui_rx_btn[6] = {{10, 264, 48, 48}, {64, 264, 54, 48}, {124, 264, 54, 48}, {184, 264, 90, 48}, {280, 264, 90, 48}, {376, 264, SUI_SAVE_W(94), 48}};
++#endif
++
++static void sui_draw_xy_buttons(int pressed) {
++  bool il = sui_screen == SUI_IL;
++  const sui_rect_t *bt = il ? sui_xy_btn : sui_rx_btn;
++  sui_draw_result_buttons(pressed == 1 ? 1 : 0, true);
++  for (int a = 0; a < 2; a++) {
++    const sui_rect_t *b = &bt[1 + a];
++    sui_button(b, "", false, pressed == 2 + a, sui_focus == 1 + a);
++    sui_triangle(b->x + b->w / 2, b->y + b->h / 2, a ? 1 : -1, SUI_TEXT);
++  }
++  if (il) {
++    sui_button(&bt[3], (sweep_mode & SWEEP_ENABLE) ? "Hold" : "Run", false, pressed == 4, sui_focus == 3);
++    sui_button(&bt[4], "Save S2P", false, pressed == 5, sui_focus == 4);
++  } else {
++    sui_button(&bt[3], sui_rx_phase ? "R + jX" : "Phase", true, pressed == 4, sui_focus == 3);
++    sui_button(&bt[4], sui_rx_phase ? "0/180" : "X = 0", false, pressed == 5, sui_focus == 4);
++    sui_button(&bt[5], "Save", false, pressed == 6, sui_focus == 5);
++  }
++}
++
++static void sui_xy_update(void) {   // analysis, values and plot (no frames when sui_partial)
++  if (sui_screen == SUI_IL) { sui_il_analyze(); sui_draw_il_values(); sui_render_il(); }
++  else if (sui_rx_phase)    { sui_draw_phase_values(); sui_render_phase(); }
++  else                      { sui_rx_analyze(); sui_draw_rx_values(); sui_render_rx(); }
++}
++
++static void sui_draw_xy(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  if (sui_mk >= sweep_points) sui_mk = sweep_points / 2;
++  sui_xy_update();
++  sui_draw_xy_buttons(0);
++}
++
++// Set up the sweep and traces, then open the insertion loss or R + jX screen
++static void sui_measure_xy(uint8_t purpose, bool with_cal) {
++  freq_t lo, hi, start, stop;
++  sui_target_range(&lo, &hi);
++  if (sui_band >= 0) sui_band_sweep(&sui_bands[sui_band], &start, &stop);
++  else { start = lo; stop = hi; }
++  if (with_cal) {
++    int slot = sui_find_cal_ex(lo, hi, purpose == P_IL);
++    if (slot >= 0) caldata_recall(slot);
++    if (cal_status & CALSTAT_APPLY) {
++      if (start < cal_frequency0) start = cal_frequency0;
++      if (stop  > cal_frequency1) stop  = cal_frequency1;
++    }
++  } else {
++    cal_status &= ~CALSTAT_APPLY;
++    request_to_redraw(REDRAW_CAL_STATUS);
++  }
++  if (sui_band == SUI_BAND_HF) sui_hf_sweep();
++  else {
++    set_sweep_frequency(ST_START, start);
++    set_sweep_frequency(ST_STOP,  stop);
++  }
++  for (int t = 1; t < TRACES_MAX; t++) set_trace_enable(t, false);
++  if (purpose == P_IL) set_trace_type(0, TRC_LOGMAG, 1);
++  else                 set_trace_type(0, TRC_R, 0);
++  set_trace_enable(0, true);
++  props_mode &= ~TD_MARKER_TRACK;
++  sui_purpose = purpose;
++  sui_mk = sweep_points / 2;
++  sui_goto(purpose == P_IL ? SUI_IL : SUI_RX);
++}
++
++// After a band or custom range is chosen for insertion loss or R + jX
++static void sui_open_measure(void) {
++  freq_t lo, hi; sui_target_range(&lo, &hi);
++  if (sui_find_cal_ex(lo, hi, sui_purpose == P_IL) == -1) sui_goto(SUI_WARN);
++  else sui_measure_xy(sui_purpose, true);
++}
++
++// Custom range: firmware keypad for START, then STOP, then back here
++static void sui_kp_start(void) {
++  sui_band = -1;
++  sui_kp_stage = 1;
++  ui_mode_keypad(KM_START);
++}
++
++static bool sui_keypad_done(int result) {
++  if (!sui_kp_stage) return false;
++  if (sui_kp_stage == 3) {        // slot name: the keypad callback already stored it on K_DONE
++    sui_kp_stage = 0;
++    ui_mode = UI_SIMPLE;
++    set_area_size(0, 0);
++    sui_goto(SUI_SLOT);
++    return true;
++  }
++  if (result == K_DONE && sui_kp_stage == 1) {
++    sui_kp_stage = 2;
++    ui_mode = UI_SIMPLE;          // let ui_mode_keypad open again
++    ui_mode_keypad(KM_STOP);
++    return true;
++  }
++  sui_kp_stage = 0;
++  ui_mode = UI_SIMPLE;
++  set_area_size(0, 0);
++  if (result != K_DONE) { sui_goto(SUI_BANDS); return true; }
++  // The keypad has set the sweep: keep that range as the custom range
++  freq_t a = get_sweep_frequency(ST_START), b = get_sweep_frequency(ST_STOP);
++  if (a > b) { freq_t t = a; a = b; b = t; }
++  if (b <= a) { sui_goto(SUI_BANDS); return true; }   // zero span: nothing to measure
++  sui_cust_lo = a; sui_cust_hi = b;
++  if (sui_for_cal)               { sui_cal_for = P_ANT; sui_start_cal(-1); }
++  else if (sui_purpose == P_ANT) { if (sui_find_cal(a, b) == -1) sui_goto(SUI_WARN); else sui_measure_band(NULL, true); }
++  else                           sui_open_measure();
++  return true;
++}
++
++//------------------------------------------------------------------------------
++// Saved calibrations (checkpoint 7): list, load, save, rename, delete.
++// A slot's name lives in the spare bytes at the end of its flash area, after
++// properties_t, so slots stay compatible with Expert mode and stock firmware.
++// Saving a slot erases its whole area, which clears the name too.
++//------------------------------------------------------------------------------
++#define SUI_NAME_MAGIC  0x4D414E53u          // "SNAM"
++#define SUI_NAME_LEN    20
++typedef struct { uint32_t magic; char name[SUI_NAME_LEN]; } sui_name_t;
++_Static_assert(sizeof(properties_t) + 32 <= SAVE_PROP_CONFIG_SIZE, "no room for slot names");
++
++static uint8_t sui_sel_slot;                 // slot open on the detail screen
++enum { CONF_DELETE = 1, CONF_REPLACE };
++static uint8_t sui_confirm;
++
++static uintptr_t sui_slot_addr(int id) { return SAVE_PROP_CONFIG_ADDR + id * SAVE_PROP_CONFIG_SIZE; }
++
++static const char *sui_slot_name(int id) {   // NULL when the slot has no name
++  const sui_name_t *n = (const sui_name_t *)(sui_slot_addr(id) + SAVE_PROP_CONFIG_SIZE - 32);
++  if (n->magic != SUI_NAME_MAGIC || n->name[0] == 0) return NULL;
++  for (int i = 0; i < SUI_NAME_LEN; i++) if (n->name[i] == 0) return n->name;
++  return NULL;
++}
++
++// Rewrite the slot's last flash page with a new name (spi_buffer holds the copy)
++static void sui_write_slot_name(int id, const char *name) {
++  uintptr_t page = sui_slot_addr(id) + SAVE_PROP_CONFIG_SIZE - FLASH_PAGESIZE;
++  uint8_t *buf = (uint8_t *)spi_buffer;
++  memcpy(buf, (const void *)page, FLASH_PAGESIZE);
++  sui_name_t *n = (sui_name_t *)(buf + FLASH_PAGESIZE - 32);
++  memset(n, 0xFF, 32);
++  if (name) {
++    n->magic = SUI_NAME_MAGIC;
++    memset(n->name, 0, SUI_NAME_LEN);
++    strncpy(n->name, name, SUI_NAME_LEN - 1);
++  }
++  flash_program_half_word_buffer((uint16_t *)page, (uint16_t *)buf, FLASH_PAGESIZE);
++}
++
++// Save the live calibration to a slot. Keeps the slot's name when it held the same range.
++static void sui_save_slot(int id) {
++  char keep[SUI_NAME_LEN] = {0};
++  const properties_t *p = get_properties(id);
++  const char *old = sui_slot_name(id);
++  if (p && old && p->_cal_frequency0 == cal_frequency0 && p->_cal_frequency1 == cal_frequency1)
++    strncpy(keep, old, SUI_NAME_LEN - 1);
++  if (caldata_save(id) != 0) return;
++  if (keep[0]) sui_write_slot_name(id, keep);
++  else if (sui_slot_name(id)) sui_write_slot_name(id, NULL);   // don't rely on the save erasing the tail
++  request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
++}
++
++static void sui_delete_slot(int id) {
++  flash_erase_pages(sui_slot_addr(id), SAVE_PROP_CONFIG_SIZE);
++  if (lastsaveid == id) lastsaveid = NO_SAVE_SLOT;   // the calibration stays in use, just not saved
++  request_to_redraw(REDRAW_CAL_STATUS);
++}
++
++// Called by the firmware keypad (KM_SLOT_NAME) when a name is entered
++static void sui_set_slot_name(const char *name) {
++  if (get_properties(sui_sel_slot)) sui_write_slot_name(sui_sel_slot, name);
++}
++
++// Short range text: 3 decimals below 100 MHz, 1 above, so 23 cm fits a cell
++static void sui_range_short(char *buf, int len, freq_t f0, freq_t f1) {
++  char a[12], b[12];
++  sui_fmt(a, sizeof a, f0 * 1e-6f, f0 < 100000000 ? 3 : 1, "");
++  sui_fmt(b, sizeof b, f1 * 1e-6f, f1 < 100000000 ? 3 : 1, "");
++  plot_printf(buf, len, "%s-%s MHz", a, b);
++}
++
++static bool sui_slot_active(int id) { return lastsaveid == id && (cal_status & CALSTAT_APPLY); }
++
++// --- list: items 0 back, 1..7 slots ----------------------------------------
++static void sui_slot_rect(int i, sui_rect_t *r) {   // i = 0..7
++#ifdef SUI_H
++  r->x = 4 + (i & 1) * 158; r->y = 56 + (i >> 1) * 45; r->w = 154; r->h = 41;
++#else
++  r->x = 10 + (i & 1) * 235; r->y = 84 + (i >> 1) * 56; r->w = 225; r->h = 50;
++#endif
++}
++
++static void sui_draw_slot_cell(int id, bool pressed) {
++  sui_rect_t r; sui_slot_rect(id, &r);
++  char buf[40], t[12];
++  const properties_t *p = get_properties(id);
++  bool foc = sui_focus == id + 1, act = sui_slot_active(id);
++  pixel_t fill = pressed ? SUI_BORDER : (p ? SUI_PANEL : SUI_BG);
++  sui_frame(&r, fill, (foc || act) ? (act && !foc ? SUI_GREEN : SUI_ACCENT) : SUI_BORDER, (foc || act) ? 2 : 1);
++  const char *nm = p ? sui_slot_name(id) : NULL;
++  if (nm) plot_printf(buf, sizeof buf, "%s", nm); else plot_printf(buf, sizeof buf, "Slot %d", id);
++  const int px = SUI_T(8, 6), sub = r.h - SUI_FH - (LCD_WIDTH == 320 ? 4 : 6);
++  int size = sui_text_width(buf, 2) <= r.w - 40 ? 2 : 1;
++  sui_text(r.x + px, r.y + (size == 2 ? SUI_T(5, 2) : SUI_T(10, 6)), buf, p ? SUI_TEXT : SUI_DIM, fill, size);
++  if (nm) { plot_printf(t, sizeof t, "%d", id); sui_text(r.x + r.w - 10 - sui_text_width(t, 1), r.y + SUI_T(8, 4), t, SUI_MUTED, fill, 1); }
++  if (act) sui_fill(r.x + r.w - 26, r.y + SUI_T(10, 6), 6, 6, SUI_GREEN);
++  if (!p) { sui_text(r.x + px, r.y + sub, "empty", SUI_DIM, fill, 1); return; }
++  char rng[28]; sui_range_short(rng, sizeof rng, p->_cal_frequency0, p->_cal_frequency1);
++  plot_printf(buf, sizeof buf, "%s, %d%s", rng, p->_sweep_points, (p->_cal_status & CALSTAT_ET) ? ", THRU" : "");
++  if (sui_text_width(buf, 1) > r.w - 2 * px)    // H: drop the point count before cutting the range
++    plot_printf(buf, sizeof buf, "%s%s", rng, (p->_cal_status & CALSTAT_ET) ? ", THRU" : "");
++  sui_text(r.x + px, r.y + sub, buf, SUI_MUTED, fill, 1);
++}
++
++static void sui_draw_slots(void) {
++  sui_draw_header(SUI_T("Saved calibrations", "Saved cals"), NULL, false);
++  for (int i = 0; i < SAVEAREA_MAX; i++) sui_draw_slot_cell(i, false);
++  if (SAVEAREA_MAX < 8) {                      // next cell: what is in use now (7 on the H4, 5 on the H)
++    sui_rect_t r; sui_slot_rect(SAVEAREA_MAX, &r);
++    char buf[32];
++    sui_text(r.x + SUI_T(8, 6), r.y + SUI_T(8, 3), "In use now", SUI_MUTED, SUI_BG, 1);
++    if (!(cal_status & CALSTAT_APPLY))   plot_printf(buf, sizeof buf, "no calibration");
++    else if (lastsaveid != NO_SAVE_SLOT) plot_printf(buf, sizeof buf, "slot %d", lastsaveid);
++    else                                 plot_printf(buf, sizeof buf, "not saved");
++    sui_text(r.x + SUI_T(8, 6), r.y + SUI_T(24, 16), buf, SUI_TEXT, SUI_BG, 2);
++  }
++}
++
++// --- detail: items 0 back, 1 load, 2 save here, 3 rename, 4 delete ----------
++#ifdef SUI_H
++static const sui_rect_t sui_slot_btn[5] = {{0}, {4, 148, 154, 40}, {162, 148, 154, 40}, {4, 194, 154, 40}, {162, 194, 154, 40}};
++#else
++static const sui_rect_t sui_slot_btn[5] = {{0}, {10, 196, 225, 52}, {245, 196, 225, 52}, {10, 256, 225, 52}, {245, 256, 225, 52}};
++#endif
++
++static bool sui_slot_item_enabled(int item) {
++  bool full = get_properties(sui_sel_slot) != NULL;
++  if (item == 1 || item == 3 || item == 4) return full;
++  if (item == 2) return (cal_status & CALSTAT_APPLY) != 0;
++  return true;
++}
++
++static void sui_draw_slot_buttons(int pressed) {
++  static const char *const lbl[5] = {"", "Load", "Save current", "Rename", "Delete"};
++  for (int i = 1; i <= 4; i++) {
++    if (sui_slot_item_enabled(i)) sui_button(&sui_slot_btn[i], lbl[i], i == 1, pressed == i, sui_focus == i);
++    else {                                         // disabled: dim outline only
++      sui_frame(&sui_slot_btn[i], SUI_BG, SUI_BORDER, 1);
++      int sz = sui_text_width(lbl[i], 2) <= sui_slot_btn[i].w - 16 ? 2 : 1;
++      sui_text(sui_slot_btn[i].x + (sui_slot_btn[i].w - sui_text_width(lbl[i], sz)) / 2, sui_slot_btn[i].y + (sui_slot_btn[i].h - SUI_FH * sz) / 2, lbl[i], SUI_DIM, SUI_BG, sz);
++    }
++  }
++}
++
++static void sui_draw_slot_detail(void) {
++  char buf[48], rng[32];
++  plot_printf(buf, sizeof buf, "Slot %d", sui_sel_slot);
++  sui_draw_header(buf, sui_slot_active(sui_sel_slot) ? "in use now" : NULL, false);
++  const properties_t *p = get_properties(sui_sel_slot);
++#ifdef SUI_H
++  const int dx = 6; const int16_t dy[6] = {60, 86, 58, 84, 98, 114};
++#else
++  const int dx = 20; const int16_t dy[6] = {96, 128, 92, 124, 142, 160};
++#endif
++  if (!p) {
++    sui_text(dx, dy[0], "Empty", SUI_DIM, SUI_BG, 2);
++    sui_text(dx, dy[1], (cal_status & CALSTAT_APPLY) ? "Save current stores the calibration in use now." : "Calibrate first, then save it here.", SUI_MUTED, SUI_BG, 1);
++  } else {
++    const char *nm = sui_slot_name(sui_sel_slot);
++    sui_text(dx, dy[2], nm ? nm : "No name", nm ? SUI_TEXT : SUI_DIM, SUI_BG, 2);
++    sui_freq_range(rng, sizeof rng, p->_cal_frequency0, p->_cal_frequency1);
++    sui_text(dx, dy[3], rng, SUI_TEXT, SUI_BG, 1);
++    plot_printf(buf, sizeof buf, "%d points, %s", p->_sweep_points, (p->_cal_status & CALSTAT_ET) ? "with THRU (S11 and S21)" : "no THRU (S11 only)");
++    sui_text(dx, dy[4], buf, SUI_MUTED, SUI_BG, 1);
++    sui_text(dx, dy[5], "Load makes it the calibration in use. Bands it", SUI_MUTED, SUI_BG, 1);
++    sui_text(dx, dy[5] + 14, "covers then use it before any other slot.", SUI_MUTED, SUI_BG, 1);
++  }
++  sui_draw_slot_buttons(0);
++}
++
++// --- confirm: items 0 outside, 1 cancel, 2 confirm --------------------------
++static void sui_draw_confirm_buttons(int pressed) {
++  sui_button(&sui_warn_btn[0], "Cancel", false, pressed == 1, sui_focus == 1);
++  sui_button(&sui_warn_btn[1], sui_confirm == CONF_DELETE ? "Delete" : "Replace", true, pressed == 2, sui_focus == 2);
++}
++
++static void sui_draw_confirm(void) {
++  char buf[48], rng[32];
++  const properties_t *p = get_properties(sui_sel_slot);
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_frame(&sui_warn_box, SUI_PANEL, SUI_RED, 1);
++  plot_printf(buf, sizeof buf, "%s slot %d?", sui_confirm == CONF_DELETE ? "Delete" : "Replace", sui_sel_slot);
++  sui_text(SUI_WX, sui_warn_y[0], buf, SUI_TEXT, SUI_PANEL, 2);
++  const char *nm = sui_slot_name(sui_sel_slot);
++  if (p) {
++    sui_freq_range(rng, sizeof rng, p->_cal_frequency0, p->_cal_frequency1);
++    plot_printf(buf, sizeof buf, "It holds %s%s%s", nm ? nm : "", nm ? ", " : "", rng);
++    sui_text(SUI_WX, sui_warn_y[1], buf, SUI_MUTED, SUI_PANEL, 1);
++  }
++  if (sui_confirm == CONF_REPLACE) {
++    sui_freq_range(rng, sizeof rng, cal_frequency0, cal_frequency1);
++    plot_printf(buf, sizeof buf, "with the calibration in use, %s.", rng);
++    sui_text(SUI_WX, sui_warn_y[1] + 18, buf, SUI_MUTED, SUI_PANEL, 1);
++    sui_text(SUI_WX, sui_warn_y[1] + 36, "Its name is cleared because the range differs.", SUI_MUTED, SUI_PANEL, 1);
++  } else
++    sui_text(SUI_WX, sui_warn_y[1] + 18, "This cannot be undone.", SUI_MUTED, SUI_PANEL, 1);
++  sui_draw_confirm_buttons(0);
++}
++
++static void sui_slot_save_request(void) {
++  const properties_t *p = get_properties(sui_sel_slot);
++  if (p && (p->_cal_frequency0 != cal_frequency0 || p->_cal_frequency1 != cal_frequency1)) {
++    sui_confirm = CONF_REPLACE; sui_goto(SUI_CONFIRM); return;
++  }
++  sui_save_slot(sui_sel_slot);
++  sui_goto(SUI_SLOT);
++}
++
++//------------------------------------------------------------------------------
++// All HF (V0.2): 1.8 to 30 MHz in one 401-point sweep, with the lowest SWR in
++// each HF amateur band. The ten HF bands are the first ten entries of sui_bands.
++//------------------------------------------------------------------------------
++#define SUI_HF_F0      1800000U
++#define SUI_HF_F1      30000000U
++#define SUI_HF_BANDS   10
++#ifdef SUI_H
++static const sui_rect_t sui_hf_plot = {22, 23, 294, 70};
++#else
++static const sui_rect_t sui_hf_plot = {34, 30, 436, 112};
++#endif
++
++static void sui_hf_sweep(void) {
++  if (sui_prev_points == 0) sui_prev_points = sweep_points;   // restored when leaving (sui_goto)
++  set_sweep_frequency(ST_START, SUI_HF_F0);
++  set_sweep_frequency(ST_STOP,  SUI_HF_F1);
++  set_sweep_points(SUI_HF_POINTS);
++}
++
++// Lowest SWR inside band k, from the points that fall in it plus the point nearest its
++// centre (30 m is narrower than one 70 kHz step, so it may hold no point at all)
++static float sui_hf_band_min(int k, int *at) {
++  const sui_band_t *b = &sui_bands[k];
++  int n = sweep_points;
++  float f0 = getFrequency(0), df = (float)(getFrequency(n - 1) - getFrequency(0)) / (n - 1);
++  int c = (int)(((float)(b->lo + b->hi) / 2 - f0) / df + 0.5f);
++  if (c < 0) c = 0;
++  if (c > n - 1) c = n - 1;
++  float best = sui_swr(c); *at = c;
++  for (int i = 0; i < n; i++) {
++    freq_t f = getFrequency(i);
++    if (f < b->lo || f > b->hi) continue;
++    float s = sui_swr(i);
++    if (s < best) { best = s; *at = i; }
++  }
++  return best;
++}
++
++static int sui_hf_y(float s) {
++  if (s > 4.0f) s = 4.0f;
++  int y = (int)((1.0f - (s - 1.0f) / 3.0f) * (sui_hf_plot.h - 1) + 0.5f);
++  return y < 0 ? 0 : (y > sui_hf_plot.h - 1 ? sui_hf_plot.h - 1 : y);
++}
++
++static int sui_hf_col(int col, int k) {
++  (void)k;
++  float t = sui_col_index(col, sui_hf_plot.w);
++  int i = (int)t; if (i > sweep_points - 2) i = sweep_points - 2;
++  float f = t - i;
++  return sui_hf_y(sui_swr(i) * (1 - f) + sui_swr(i + 1) * f);
++}
++
++static void sui_render_hf(void) {
++  const sui_rect_t *pr = &sui_hf_plot;
++  const int SW = SPI_BUFFER_SIZE / pr->h;
++  float f0 = getFrequency(0), f1 = getFrequency(sweep_points - 1);
++  int y2 = sui_hf_y(2.0f);
++  for (int sx = 0; sx < pr->w; sx += SW) {
++    int w = pr->w - sx < SW ? pr->w - sx : SW;
++    for (int x = 0; x < w; x++) {
++      int col = sx + x;
++      freq_t fa = f0 + (f1 - f0) * col / (pr->w - 1), fb = f0 + (f1 - f0) * (col + 1) / (pr->w - 1);
++      bool band = false;                       // shade columns that touch a ham band
++      for (int k = 0; k < SUI_HF_BANDS && !band; k++) band = fb >= sui_bands[k].lo && fa <= sui_bands[k].hi;
++      int ya = sui_hf_col(col, 0), yb = col + 1 < pr->w ? sui_hf_col(col + 1, 0) : ya;
++      int t0 = ya < yb ? ya : yb, t1 = (ya < yb ? yb : ya) + 1;
++      for (int y = 0; y < pr->h; y++) {
++        pixel_t c = band ? SUI_BORDER : SUI_PANEL;
++        if (y == pr->h - 1) c = SUI_DIM;
++        else if (y == y2 && ((col >> 2) & 1)) c = SUI_DIM;
++        if (y >= t0 && y <= t1) c = SUI_ACCENT;
++        spi_buffer[y * w + x] = c;
++      }
++    }
++    lcd_bulk(pr->x + sx, pr->y, w, pr->h);
++  }
++}
++
++static void sui_draw_hf_axes(void) {
++  const sui_rect_t *pr = &sui_hf_plot;
++  static const uint8_t ticks[] = {2, 5, 10, 15, 20, 25, 30};
++  char buf[8];
++  sui_text(8, pr->y, "4", SUI_MUTED, SUI_BG, 1);
++  sui_text(8, pr->y + sui_hf_y(3.0f) - 5, "3", SUI_MUTED, SUI_BG, 1);
++  sui_text(8, pr->y + sui_hf_y(2.0f) - 5, "2", SUI_MUTED, SUI_BG, 1);
++  sui_text(8, pr->y + pr->h - SUI_FH, "1", SUI_MUTED, SUI_BG, 1);
++  for (unsigned i = 0; i < ARRAY_COUNT(ticks); i++) {
++    int x = pr->x + (int)((ticks[i] * 1e6f - SUI_HF_F0) / (SUI_HF_F1 - SUI_HF_F0) * (pr->w - 1));
++    if (i + 1 == ARRAY_COUNT(ticks)) { sui_text(pr->x + pr->w - sui_text_width("30 MHz", 1), pr->y + pr->h + 4, "30 MHz", SUI_MUTED, SUI_BG, 1); break; }
++    plot_printf(buf, sizeof buf, "%d", ticks[i]);
++    sui_text(x - sui_text_width(buf, 1) / 2, pr->y + pr->h + 4, buf, SUI_MUTED, SUI_BG, 1);
++  }
++}
++
++// cells: 2 rows of 5, items 3..12
++static void sui_hf_cell_rect(int k, sui_rect_t *r) {
++#ifdef SUI_H
++  r->x = 4 + (k % 5) * 63; r->y = 108 + (k / 5) * 44; r->w = 59; r->h = 40;
++#else
++  r->x = 10 + (k % 5) * 93; r->y = 160 + (k / 5) * 52; r->w = 87; r->h = 46;
++#endif
++}
++
++static void sui_draw_hf_cell(int k, bool pressed) {
++  sui_rect_t r; sui_hf_cell_rect(k, &r);
++  int at; float s = sui_hf_band_min(k, &at);
++  bool foc = sui_focus == k + 4;
++  pixel_t fill = pressed ? SUI_BORDER : SUI_PANEL;
++  if (sui_partial && !pressed) sui_fill(r.x + 2, r.y + 2, r.w - 4, r.h - 4, fill);
++  else sui_frame(&r, fill, foc ? SUI_ACCENT : SUI_BORDER, foc ? 2 : 1);
++  char buf[12];
++  sui_text(r.x + 6, r.y + (LCD_WIDTH == 320 ? 3 : 5), sui_bands[k].name, SUI_TEXT, fill, 1);
++#ifndef SUI_H                     // no room for the frequency of the best SWR on the H: zoom in for it
++  sui_fmt_mhz(buf, sizeof buf, getFrequency(at));
++  sui_text(r.x + r.w - 6 - sui_text_width(buf, 1), r.y + 5, buf, SUI_MUTED, fill, 1);
++#else
++  (void)at;
++#endif
++  pixel_t c = s <= 2.0f ? SUI_GREEN : (s <= 3.0f ? SUI_ACCENT : SUI_RED);
++  if (s >= 99.0f) plot_printf(buf, sizeof buf, "--"); else sui_fmt(buf, sizeof buf, s, s < 10.0f ? 2 : 1, "");
++  sui_text(r.x + 6, r.y + (LCD_WIDTH == 320 ? 16 : 20), buf, c, fill, 2);
++}
++
++// items 0 back, 1 Smith, 2 hold, 3 save, 4..13 band cells
++#ifdef SUI_H
++static const sui_rect_t sui_hf_btn[4] = {{4, 196, 44, 40}, {52, 196, 130, 40}, {186, 196, 130, 40}, {316, 196, SUI_SAVE_W(0), 40}};
++#else
++static const sui_rect_t sui_hf_btn[4] = {{10, 264, 48, 48}, {64, 264, 120, 48}, {190, 264, 110, 48}, {306, 264, SUI_SAVE_W(164), 48}};
++#endif
++
++static void sui_draw_hf_buttons(int pressed) {
++  sui_draw_result_buttons(pressed == 1 ? 1 : 0, true);
++  sui_button(&sui_hf_btn[1], "Smith", false, pressed == 2, sui_focus == 1);
++  sui_button(&sui_hf_btn[2], (sweep_mode & SWEEP_ENABLE) ? "Hold" : "Run", false, pressed == 3, sui_focus == 2);
++  sui_button(&sui_hf_btn[3], "Save S1P", false, pressed == 4, sui_focus == 3);
++}
++
++static void sui_hf_update(void) {      // per sweep: plot and cells
++  sui_render_hf();
++  for (int k = 0; k < SUI_HF_BANDS; k++) sui_draw_hf_cell(k, false);
++}
++
++static void sui_draw_hf(void) {
++  sui_fill(0, SUI_STATUS_H, LCD_WIDTH, LCD_HEIGHT - SUI_STATUS_H, SUI_BG);
++  sui_draw_status();
++  sui_draw_hf_axes();
++  sui_hf_update();
++  sui_draw_hf_buttons(0);
++}
++
++// Antenna on All HF: sweep, matching calibration, SWR trace
++static void sui_hf_start(bool with_cal) {
++  sui_band = SUI_BAND_HF;
++  if (with_cal) {
++    int slot = sui_find_cal(SUI_HF_F0, SUI_HF_F1);
++    if (slot >= 0) caldata_recall(slot);
++  } else {
++    cal_status &= ~CALSTAT_APPLY;
++    request_to_redraw(REDRAW_CAL_STATUS);
++  }
++  sui_hf_sweep();
++  for (int t = 1; t < TRACES_MAX; t++) set_trace_enable(t, false);
++  set_trace_type(0, TRC_SWR, 0);
++  set_trace_enable(0, true);
++  props_mode &= ~TD_MARKER_TRACK;
++  sui_purpose = P_ANT;
++  sui_goto(SUI_HF);
++}
++
++// Tap on a band cell: normal Antenna screen for that band, at the usual point count
++static void sui_hf_zoom(int k) {
++  if (sui_prev_points) { set_sweep_points(sui_prev_points); sui_prev_points = 0; }
++  sui_band = k;
++  sui_purpose = P_ANT;
++  if (sui_find_cal(sui_bands[k].lo, sui_bands[k].hi) == -1) sui_goto(SUI_WARN);
++  else sui_measure_band(&sui_bands[k], true);
++}
++
++//------------------------------------------------------------------------------
++// Settings (V0.4): synthesizer chip, coax type, start screen.
++// The chip is the firmware's own config._band_mode (saved with config_save). The
++// NanoVNApe extras live in the spare end of the config flash page, which stock
++// firmware never reads; config_save() erases that page, so it calls
++// sui_config_saved() afterwards to put them back.
++//------------------------------------------------------------------------------
++#define SUI_SET_MAGIC  0x45504153u           // "SAPE"
++typedef struct { uint32_t magic; uint8_t coax, vf, start, theme; } sui_settings_t;   // theme was a 0 pad byte: old records read as Dark
++#define SUI_SET_ADDR   (SAVE_CONFIG_ADDR + SAVE_CONFIG_SIZE - 32)
++_Static_assert(sizeof(config_t) + 32 <= SAVE_CONFIG_SIZE, "no room for NanoVNApe settings");
++static uint8_t sui_start_expert;             // 1 = power on into Expert
++static bool    sui_set_dirty;
++
++static void sui_settings_load(void) {
++  const sui_settings_t *t = (const sui_settings_t *)SUI_SET_ADDR;
++  if (t->magic != SUI_SET_MAGIC) return;     // keep defaults
++  if (t->coax <= SUI_COAX_COUNT) sui_coax_sel = t->coax;
++  if (t->vf >= 50 && t->vf <= 99) sui_vf_custom = t->vf;
++  sui_start_expert = t->start ? 1 : 0;
++  sui_theme = t->theme == 1 ? 1 : 0;
++  sui_apply_theme();
++}
++
++// Rewrite the config page with the current config bytes plus the settings tail
++static void sui_settings_write(void) {
++  uintptr_t page = SAVE_CONFIG_ADDR;
++  uint8_t *buf = (uint8_t *)spi_buffer;
++  memcpy(buf, (const void *)page, SAVE_CONFIG_SIZE);
++  sui_settings_t *t = (sui_settings_t *)(buf + SAVE_CONFIG_SIZE - 32);
++  memset(t, 0xFF, 32);
++  t->magic = SUI_SET_MAGIC; t->coax = sui_coax_sel; t->vf = sui_vf_custom; t->start = sui_start_expert; t->theme = sui_theme;
++  flash_program_half_word_buffer((uint16_t *)page, (uint16_t *)buf, SAVE_CONFIG_SIZE);
++  sui_set_dirty = false;
++}
++
++// Program halfwords into flash that is already erased: no erase and no spi_buffer, so it is
++// safe from the USB shell thread ("saveconfig" runs config_save() there)
++static void sui_flash_write_erased(uintptr_t dst, const void *src, int bytes) {
++  FLASH->KEYR = FLASH_KEY1;
++  FLASH->KEYR = FLASH_KEY2;
++  const uint8_t *s = (const uint8_t *)src;     // bytes, not uint16_t: no aliasing of the caller's struct
++  __IO uint16_t *p = (__IO uint16_t *)dst;
++  for (int i = 0; i < bytes / 2; i++) {
++    while (FLASH->SR == FLASH_SR_BSY) {}
++    FLASH->CR |= FLASH_CR_PG;
++    p[i] = (uint16_t)(s[2 * i] | (s[2 * i + 1] << 8));
++    while (FLASH->SR == FLASH_SR_BSY) {}
++    FLASH->CR &= ~FLASH_CR_PG;
++  }
++}
++
++// config_save() has just erased the page and written config_t: the tail is blank again
++void sui_config_saved(void) {
++  sui_settings_t t = {SUI_SET_MAGIC, sui_coax_sel, sui_vf_custom, sui_start_expert, sui_theme};
++  sui_flash_write_erased(SUI_SET_ADDR, &t, sizeof t);
++  sui_set_dirty = false;
++}
++
++static void sui_settings_save_if_changed(void) { if (sui_set_dirty) sui_settings_write(); }
++
++static const char *const sui_chip_names[3] = {"Si5351", "MS5351", "SWC5351"};
++static bool sui_chip_changed;                // show the recalibrate reminder after a change
++
++// items: 0 back, 1..3 chip, 4 coax row, 5..6 start screen
++#ifdef SUI_H
++// H items: 1..3 chip, 4 coax, 7 theme, tools 5 touch cal, 6 touch test, 8 version, 9 DFU
++#define SUI_SET_ITEMS 10
++static void sui_set_rect(int item, sui_rect_t *r) {
++  static const uint8_t tool_col[10] = {0, 0, 0, 0, 0, 0, 1, 0, 2, 3};
++  r->h = 32;
++  if (item >= 1 && item <= 3)  { r->x = 4 + (item - 1) * 106; r->y = 70; r->w = 102; }
++  else if (item == 4)          { r->x = 4;   r->y = 136; r->w = 212; }
++  else if (item == 7)          { r->x = 220; r->y = 136; r->w = 96; }
++  else if (item < 10)          { r->x = 4 + tool_col[item] * 79; r->y = 186; r->w = 75; }
++  else                         { r->w = 0; }
++}
++#else
++#define SUI_SET_ITEMS 8
++static void sui_set_rect(int item, sui_rect_t *r) {
++  if (item >= 1 && item <= 3) { r->x = 10 + (item - 1) * 155; r->y = 100; r->w = 150; r->h = 44; }
++  else if (item == 4)         { r->x = 10; r->y = 188; r->w = 300; r->h = 44; }
++  else if (item == 7)         { r->x = 320; r->y = 188; r->w = 150; r->h = 44; }
++  else                        { r->x = 10 + (item - 5) * 235; r->y = 256; r->w = 225; r->h = 44; }
++}
++#endif
++
++static void sui_draw_set_choice(int item, const char *label, bool on, bool pressed) {
++  sui_rect_t r; sui_set_rect(item, &r);
++  bool foc = sui_focus == item;
++  pixel_t fill = pressed ? SUI_BORDER : (on ? SUI_ACC_BG : SUI_PANEL);
++  sui_frame(&r, fill, (on || foc) ? SUI_ACCENT : SUI_BORDER, (on || foc) ? 2 : 1);
++  int sz = sui_text_width(label, 2) <= r.w - 16 ? 2 : 1;
++  sui_text(r.x + (r.w - sui_text_width(label, sz)) / 2, r.y + (r.h - SUI_FH * sz) / 2, label, on ? SUI_ACCENT : SUI_TEXT, fill, sz);
++}
++
++static void sui_draw_set_note(void) {
++#ifdef SUI_H
++  sui_fill(4, 106, 312, 12, SUI_BG);
++  sui_text(6, 107, sui_chip_changed ? "Saved. Recalibrate: old cals used the old chip."
++                                    : "Applied and saved at once. Recalibrate after.",
++           sui_chip_changed ? SUI_ACCENT : SUI_MUTED, SUI_BG, 1);
++#else
++  sui_fill(10, 150, 460, 14, SUI_BG);
++  sui_text(10, 151, sui_chip_changed ? "Saved. Recalibrate: existing calibrations used the old chip setting."
++                                     : "Applied and saved at once. Recalibrate after changing.",
++           sui_chip_changed ? SUI_ACCENT : SUI_MUTED, SUI_BG, 1);
++#endif
++}
++
++static void sui_draw_set_item(int item, bool pressed) {
++  char buf[24];
++  if (item == 0) { sui_draw_back(pressed, false); return; }
++  if (item <= 3) { sui_draw_set_choice(item, sui_chip_names[item - 1], config._band_mode == item - 1, pressed); return; }
++  if (item == 7) {                 // theme: one button that switches between the two
++    sui_rect_t r; sui_set_rect(7, &r);
++    bool foc = sui_focus == 7;
++    pixel_t fill = pressed ? SUI_BORDER : SUI_PANEL;
++    sui_frame(&r, fill, foc ? SUI_ACCENT : SUI_BORDER, foc ? 2 : 1);
++    const char *t = sui_theme ? "Light" : "Dark", *more = SUI_T("change >", ">");
++    int pad = LCD_WIDTH == 320 ? 8 : 14;
++    sui_text(r.x + pad, r.y + (r.h - 2 * SUI_FH) / 2, t, SUI_TEXT, fill, 2);
++    sui_text(r.x + r.w - pad - sui_text_width(more, 1), r.y + (r.h - SUI_FH + 1) / 2, more, SUI_MUTED, fill, 1);
++    return;
++  }
++#ifdef SUI_H
++  if (item >= 5) {                 // tools that used to live in Expert's CONFIG menu
++    static const char *const tool[10] = {0, 0, 0, 0, 0, "Touch cal", "Touch test", 0, "Version", "DFU"};
++    sui_rect_t r; sui_set_rect(item, &r);
++    bool foc = sui_focus == item;
++    pixel_t fill = pressed ? SUI_BORDER : SUI_PANEL;
++    sui_frame(&r, fill, foc ? SUI_ACCENT : SUI_BORDER, foc ? 2 : 1);
++    sui_text(r.x + (r.w - sui_text_width(tool[item], 1)) / 2, r.y + (r.h - SUI_FH) / 2, tool[item], SUI_TEXT, fill, 1);
++    return;
++  }
++#endif
++  if (item >= 5) { sui_draw_set_choice(item, item == 5 ? "NanoVNApe" : "Expert", sui_start_expert == item - 5, pressed); return; }
++  sui_rect_t r; sui_set_rect(4, &r);
++  bool foc = sui_focus == 4;
++  pixel_t fill = pressed ? SUI_BORDER : SUI_PANEL;
++  sui_frame(&r, fill, foc ? SUI_ACCENT : SUI_BORDER, foc ? 2 : 1);
++  int pad = LCD_WIDTH == 320 ? 8 : 14;
++  sui_text(r.x + pad, r.y + (r.h - 2 * SUI_FH) / 2, sui_coax_sel < SUI_COAX_COUNT ? sui_coax[sui_coax_sel].name : "Custom", SUI_TEXT, fill, 2);
++  plot_printf(buf, sizeof buf, "VF 0.%02d  >", sui_vf());
++  sui_text(r.x + r.w - pad - sui_text_width(buf, 1), r.y + (r.h - SUI_FH + 1) / 2, buf, SUI_MUTED, fill, 1);
++}
++
++static void sui_draw_settings(void) {
++  sui_draw_header("Settings", NULL, false);
++#ifdef SUI_H
++  sui_text(6, 58, "Synthesizer chip", SUI_MUTED, SUI_BG, 1);
++  sui_text(6, 124, "Coax for cable tests", SUI_MUTED, SUI_BG, 1);
++  sui_text(222, 124, "Theme", SUI_MUTED, SUI_BG, 1);
++  sui_text(6, 174, "Tools", SUI_MUTED, SUI_BG, 1);
++  sui_text(6, 224, "DFU restarts in firmware update mode.", SUI_DIM, SUI_BG, 1);
++#else
++  sui_text(10, 86, "Synthesizer chip", SUI_MUTED, SUI_BG, 1);
++  sui_text(10, 174, "Coax for cable tests", SUI_MUTED, SUI_BG, 1);
++  sui_text(320, 174, "Theme", SUI_MUTED, SUI_BG, 1);
++  sui_text(10, 242, "Start screen at power-on", SUI_MUTED, SUI_BG, 1);
++#endif
++  sui_draw_set_note();
++  for (int i = 1; i < SUI_SET_ITEMS; i++) sui_draw_set_item(i, false);
++}
++
++static void sui_set_chip(int mode) {
++  if (config._band_mode == mode) return;
++  config._band_mode = mode;
++  si5351_set_band_mode(config._band_mode);
++  config_save();                       // also rewrites the NanoVNApe settings (sui_config_saved)
++  sui_chip_changed = true;
++  for (int i = 1; i <= 3; i++) sui_draw_set_item(i, false);
++  sui_draw_set_note();
++}
++
++#ifndef SUI_H                        // the H has no Expert to start in
++static void sui_set_start(int expert) {
++  if (sui_start_expert == expert) return;
++  sui_start_expert = expert;
++  sui_settings_write();
++  sui_draw_set_item(5, false); sui_draw_set_item(6, false);
++}
++#endif
++
++static int sui_set_item_at(int x, int y) {
++  if (sui_hit(&sui_back_rect, x, y)) return 0;
++  for (int i = 1; i < SUI_SET_ITEMS; i++) { sui_rect_t r; sui_set_rect(i, &r); if (sui_hit(&r, x, y)) return i; }
++  return -1;
++}
++
++// Called from draw_all() after each completed sweep while Simple mode owns the screen
++void ui_simple_sweep_done(void) {
++  if (ui_mode != UI_SIMPLE) return;
++  sui_partial = true;
++  if (sui_screen == SUI_RESULT) {
++    sui_draw_status();
++    sui_analyze();
++    if (!sui_ant_manual || sui_mk >= sweep_points) { sui_ant_manual = false; sui_mk = sui_res.dip; }
++    sui_draw_result_values();
++    sui_render_swr();
++  } else if (sui_screen == SUI_CABLE) {
++    sui_draw_status();
++    sui_cable_analyze();
++    sui_draw_cable_values();
++    sui_render_cable();
++  } else if (sui_screen == SUI_HF) {
++    sui_draw_status();
++    sui_hf_update();
++  } else if (sui_screen == SUI_IL || sui_screen == SUI_RX) {
++    sui_draw_status();
++    if (sui_mk >= sweep_points) sui_mk = sweep_points / 2;
++    sui_xy_update();
++  } else if (sui_screen == SUI_FAULT) {
++    sui_draw_status();
++    sui_fault_analyze();
++    sui_draw_fault_values();
++    sui_render_fault();
++  } else if (sui_screen == SUI_SMITH) {
++    sui_draw_status();
++    sui_analyze();
++    if (sui_mk >= sweep_points) sui_mk = sui_res.dip;
++    sui_render_smith();
++    sui_draw_smith_values();
++  }
++  sui_partial = false;
++}
++
++//------------------------------------------------------------------------------
++// Actions
++//------------------------------------------------------------------------------
++static void sui_draw_screen(void) {
++  switch (sui_screen) {
++    case SUI_HOME:  sui_draw_home();  break;
++    case SUI_BANDS: sui_draw_bands(); break;
++    case SUI_WARN:  sui_draw_warn();  break;
++    case SUI_CAL:   sui_draw_cal();   break;
++    case SUI_RESULT: sui_draw_result(); break;
++    case SUI_SMITH: sui_draw_smith(); break;
++    case SUI_COAX:  sui_draw_coax();  break;
++    case SUI_CABLE: sui_draw_cable(); break;
++    case SUI_CWARN: sui_draw_cable_warn(); break;
++    case SUI_FAULT: sui_draw_fault(); break;
++    case SUI_IL:
++    case SUI_RX:    sui_draw_xy();    break;
++    case SUI_SLOTS: sui_draw_slots(); break;
++    case SUI_SLOT:  sui_draw_slot_detail(); break;
++    case SUI_CONFIRM: sui_draw_confirm(); break;
++    case SUI_HF:    sui_draw_hf();    break;
++    case SUI_SETTINGS: sui_draw_settings(); break;
++    default:        sui_draw_save();  break;
++  }
++}
++
++static void sui_goto(uint8_t screen) {
++  // Leaving a 401-point screen (All HF, cable) for the grid or home: put the user's point count back
++  if ((screen == SUI_HOME || screen == SUI_BANDS) && sui_prev_points) {
++    set_sweep_points(sui_prev_points);
++    sui_prev_points = 0;
++  }
++  sui_screen = screen;
++  sui_focus = -1;
++  sui_draw_screen();
++}
++
++// Antenna preset: band sweep, matching calibration, SWR trace, marker on the dip.
++// b NULL: the custom range, swept exactly (no margins).
++// with_cal false: no calibration covers the band, so correction is turned off.
++static void sui_measure_band(const sui_band_t *b, bool with_cal) {
++  freq_t lo, hi, start, stop;
++  if (b) { lo = b->lo; hi = b->hi; sui_band_sweep(b, &start, &stop); }
++  else   { sui_target_range(&lo, &hi); start = lo; stop = hi; }
++  if (with_cal) {
++    int slot = sui_find_cal(lo, hi);
++    if (slot >= 0) caldata_recall(slot);   // loads that slot's calibration (and its settings)
++    if (cal_status & CALSTAT_APPLY) {      // keep the margins inside the calibrated range
++      if (start < cal_frequency0) start = cal_frequency0;
++      if (stop  > cal_frequency1) stop  = cal_frequency1;
++    }
++  } else {
++    cal_status &= ~CALSTAT_APPLY;
++    request_to_redraw(REDRAW_CAL_STATUS);
++  }
++  set_sweep_frequency(ST_START, start);
++  set_sweep_frequency(ST_STOP,  stop);
++  for (int t = 1; t < TRACES_MAX; t++) set_trace_enable(t, false);
++  set_trace_type(0, TRC_SWR, 0);
++  set_trace_enable(0, true);
++  markers[0].enabled = TRUE;
++  active_marker = 0;
++  apply_VNA_mode(VNA_MODE_SEARCH, VNA_MODE_SET);   // search minimum
++  props_mode |= TD_MARKER_TRACK;                   // follow the dip on every sweep
++  marker_search();
++  sui_ant_manual = false;                          // NanoVNApe marker follows the dip until moved
++  sui_goto(SUI_RESULT);
++}
++
++static void sui_start_cal(int band) {
++  sui_band = band;
++  if (band >= 0) {
++    freq_t start, stop;
++    sui_band_sweep(&sui_bands[band], &start, &stop);
++    set_sweep_frequency(ST_START, start);
++    set_sweep_frequency(ST_STOP,  stop);
++  } else if (band == -1 && sui_cust_hi > sui_cust_lo) {
++    set_sweep_frequency(ST_START, sui_cust_lo);
++    set_sweep_frequency(ST_STOP,  sui_cust_hi);
++  } else if (band == SUI_BAND_CABLE)
++    sui_cable_sweep();
++  else if (band == SUI_BAND_HF)
++    sui_hf_sweep();
++  sui_prev_slot = lastsaveid;
++  sui_step = 0;
++  sui_done_mask = 0;
++  sui_goto(SUI_CAL);
++}
++
++static void sui_cancel_cal(void) {
++  // Measurements change the live calibration; put back the slot that was loaded before
++  if (sui_done_mask && sui_prev_slot != NO_SAVE_SLOT)
++    caldata_recall(sui_prev_slot);
++  if (sui_prev_points) { set_sweep_points(sui_prev_points); sui_prev_points = 0; }
++  sui_goto(SUI_HOME);
++}
++
++static void sui_cal_finish(void) {
++  cal_done();
++  sui_slot = sui_default_slot();
++  sui_goto(SUI_SAVE);
++}
++
++static void sui_cal_measure(void) {
++  sui_draw_cal_buttons(2, "Measuring...");
++  if (sui_step == 0) {          // fresh calibration over the current sweep
++    cal_status &= CALSTAT_ENHANCED_RESPONSE;
++    lastsaveid = NO_SAVE_SLOT;
++  }
++  cal_collect(sui_cal_steps[sui_step].type);
++  sui_done_mask |= 1 << sui_step;
++  if (++sui_step >= SUI_STEPS) { sui_cal_finish(); return; }
++  sui_focus = -1;
++  sui_draw_cal();
++}
++
++static void sui_after_cal(void) {
++  if (sui_band == SUI_BAND_CABLE) sui_cable_start();
++  else if (sui_cal_for == P_IL || sui_cal_for == P_RX) sui_measure_xy(sui_cal_for, true);
++  else if (sui_band == SUI_BAND_HF) sui_hf_start(true);
++  else sui_measure_band(sui_band >= 0 ? &sui_bands[sui_band] : NULL, true);
++}
++
++static void sui_activate(int item) {
++  switch (sui_screen) {
++    case SUI_HOME:
++      if (item == TILE_ANTENNA)     { sui_purpose = P_ANT; sui_goto(SUI_BANDS); }
++      else if (item == TILE_CAL)    { sui_purpose = P_CAL; sui_goto(SUI_BANDS); }
++      else if (item == TILE_IL)     { sui_purpose = P_IL;  sui_goto(SUI_BANDS); }
++      else if (item == TILE_RX)     { sui_purpose = P_RX;  sui_goto(SUI_BANDS); }
++      else if (item == TILE_CABLE)  {
++        sui_prev_points = sweep_points;
++        if (sui_find_cable_cal() == -1) sui_goto(SUI_CWARN); else sui_cable_start();
++      }
++      else if (item == TILE_EXPERT) ui_mode_normal();
++      else if (item == TILE_SETTINGS) { sui_chip_changed = false; sui_goto(SUI_SETTINGS); }
++      break;
++    case SUI_BANDS:
++      if (item == 0) { sui_goto(SUI_HOME); break; }
++      if (item == SUI_SAVED_ITEM) { sui_goto(SUI_SLOTS); break; }
++      if (item == SUI_HF_ITEM) {
++        sui_band = SUI_BAND_HF;
++        if (sui_for_cal)               { sui_cal_for = P_ANT; sui_start_cal(SUI_BAND_HF); }
++        else if (sui_purpose != P_ANT) sui_open_measure();
++        else if (sui_find_cal(1800000U, 30000000U) == -1) sui_goto(SUI_WARN);
++        else                           sui_hf_start(true);
++        break;
++      }
++      if (item - 1 == SUI_CUSTOM) { sui_kp_start(); break; }   // START, then STOP, then sui_keypad_done
++
++      sui_band = item - 1;
++      if (sui_for_cal)                 { sui_cal_for = P_ANT; sui_start_cal(sui_band); }
++      else if (sui_purpose != P_ANT)   sui_open_measure();
++      else if (sui_find_cal(sui_bands[sui_band].lo, sui_bands[sui_band].hi) == -1) sui_goto(SUI_WARN);
++      else                             sui_measure_band(&sui_bands[sui_band], true);
++      break;
++    case SUI_WARN:
++      if (item == 0 || (item == 1 && sui_purpose == P_IL)) sui_goto(SUI_BANDS);
++      else if (item == 1) {
++        if (sui_purpose == P_RX)          sui_measure_xy(P_RX, false);
++        else if (sui_band == SUI_BAND_HF) sui_hf_start(false);
++        else                              sui_measure_band(sui_band >= 0 ? &sui_bands[sui_band] : NULL, false);
++      }
++      else { sui_cal_for = sui_purpose; sui_start_cal(sui_band); }
++      break;
++    case SUI_CAL:
++      if (item == 0) sui_cancel_cal();
++      else if (item == 1) {
++        if (sui_step == 0) sui_cancel_cal();
++        else { sui_step--; sui_focus = -1; sui_draw_cal(); }
++      }
++      else if (item == 2) sui_cal_measure();
++      else if (item == 3 && sui_can_skip()) sui_cal_finish();   // skip THRU
++      break;
++    case SUI_RESULT: {
++      int n = sweep_points, step = n > 100 ? n / 100 : 1;
++      if (item == 0)      { sui_purpose = P_ANT; sui_goto(SUI_BANDS); }
++      else if (item == 1 || item == 2) {     // move the marker by hand; it stops following the dip
++        bool was = sui_ant_manual;
++        if (!was || sui_mk >= n) { sui_ant_manual = true; sui_mk = sui_res.dip; }
++        int m = (int)sui_mk + (item == 2 ? step : -step);
++        sui_mk = m < 0 ? 0 : (m >= n ? n - 1 : m);
++        sui_partial = was; sui_draw_result_values(); sui_render_swr(); sui_partial = false;
++      }
++      else if (item == 3) { sui_smith_from = SUI_RESULT; if (!sui_ant_manual) sui_mk = sui_res.dip; sui_goto(SUI_SMITH); }
++      else if (item == 4) { toggle_sweep(); sui_draw_result_buttons(0, false); }
++      else if (item == 5) {
++#ifdef __USE_SD_CARD__
++        sui_save_snp(FMT_S1P_FILE);
++#endif
++        sui_draw_screen();
++      }
++      else if (item == 6 && sui_ant_manual) {  // Dip at tile: back to the dip, follow it again
++        sui_ant_manual = false; sui_mk = sui_res.dip;
++        sui_draw_result_values(); sui_render_swr();
++      }
++      break;
++    }
++    case SUI_SMITH: {
++      int n = sweep_points, step = n > 100 ? n / 100 : 1;
++      bool ant = sui_smith_from == SUI_RESULT;   // keep the Antenna screen's marker in step
++      if (item == 0)      { sui_purpose = P_ANT; sui_goto(SUI_BANDS); }
++      else if (item == 1) sui_goto(sui_smith_from);
++      else if (item == 5) {
++#ifdef __USE_SD_CARD__
++        sui_save_snp(FMT_S1P_FILE);
++#endif
++        sui_draw_screen();
++      }
++      else if (item == 2 || item == 3) {
++        int m = (int)sui_mk + (item == 3 ? step : -step);
++        sui_mk = m < 0 ? 0 : (m >= n ? n - 1 : m);
++        if (ant) sui_ant_manual = true;
++        sui_partial = true; sui_render_smith(); sui_draw_smith_values(); sui_partial = false;
++      }
++      else if (item == 4) {
++        sui_mk = sui_res.dip; if (ant) sui_ant_manual = false;
++        sui_partial = true; sui_render_smith(); sui_draw_smith_values(); sui_partial = false;
++      }
++      break;
++    }
++    case SUI_IL:
++    case SUI_RX: {
++      int n = sweep_points, step = n > 100 ? n / 100 : 1;
++      bool il = sui_screen == SUI_IL;
++      if (item == 0) sui_goto(SUI_BANDS);
++      else if (item == 1 || item == 2) {
++        int m = (int)sui_mk + (item == 2 ? step : -step);
++        sui_mk = m < 0 ? 0 : (m >= n ? n - 1 : m);
++        sui_partial = true; sui_xy_update(); sui_partial = false;
++      }
++      else if (item == 3 && il) { toggle_sweep(); sui_draw_xy_buttons(0); }
++      else if (item == 3) { sui_rx_phase = !sui_rx_phase; sui_draw_screen(); }
++      else if (item == 4 && !il) { sui_rx_next_zero(); sui_partial = true; sui_xy_update(); sui_partial = false; }
++      else {
++#ifdef __USE_SD_CARD__
++        sui_save_snp(il ? FMT_S2P_FILE : FMT_S1P_FILE);
++#endif
++        sui_draw_screen();
++      }
++      break;
++    }
++    case SUI_HF:
++      if (item == 0) sui_goto(SUI_BANDS);
++      else if (item == 1) { sui_smith_from = SUI_HF; sui_mk = 0xFFFF; sui_goto(SUI_SMITH); }   // marker starts on the overall dip
++      else if (item == 2) { toggle_sweep(); sui_draw_hf_buttons(0); }
++      else if (item == 3) {
++#ifdef __USE_SD_CARD__
++        sui_save_snp(FMT_S1P_FILE);
++#endif
++        sui_draw_screen();
++      }
++      else sui_hf_zoom(item - 4);
++      break;
++    case SUI_SLOTS:
++      if (item == 0) sui_goto(SUI_BANDS);
++      else { sui_sel_slot = item - 1; sui_goto(SUI_SLOT); }
++      break;
++    case SUI_SLOT:
++      if (item == 0) sui_goto(SUI_SLOTS);
++      else if (item == 1) { caldata_recall(sui_sel_slot); request_to_redraw(REDRAW_CAL_STATUS); sui_goto(SUI_SLOTS); }
++      else if (item == 2) sui_slot_save_request();
++      else if (item == 3) { sui_kp_stage = 3; ui_mode_keypad(KM_SLOT_NAME); }
++      else { sui_confirm = CONF_DELETE; sui_goto(SUI_CONFIRM); }
++      break;
++    case SUI_CONFIRM:
++      if (item == 2) {
++        if (sui_confirm == CONF_DELETE) sui_delete_slot(sui_sel_slot);
++        else                            sui_save_slot(sui_sel_slot);
++      }
++      sui_goto(SUI_SLOT);
++      break;
++    case SUI_CWARN:
++      if (item <= 1) { sui_prev_points = 0; sui_goto(SUI_HOME); }
++      else sui_start_cal(SUI_BAND_CABLE);
++      break;
++    case SUI_CABLE:
++      if (item == 0) sui_cable_leave();
++      else if (item == 1) { toggle_sweep(); sui_draw_cable_buttons(0); }
++      else if (item == 2) sui_goto(SUI_FAULT);
++      else if (item == 3) {
++#ifdef __USE_SD_CARD__
++        sui_save_snp(FMT_S2P_FILE);
++#endif
++        sui_draw_screen();
++      }
++      else { sui_coax_return = SUI_CABLE; sui_goto(SUI_COAX); }
++      break;
++    case SUI_FAULT:
++      if (item == 0) sui_goto(SUI_CABLE);
++      else if (item == 1) {
++        float m = sui_max_range();
++        do sui_range_idx = (sui_range_idx + 1) % ARRAY_COUNT(sui_ranges);
++        while (sui_range_idx && sui_ranges[sui_range_idx - 1] >= m);   // stop past the unambiguous range
++        sui_draw_screen();
++      }
++      else if (item == 2) { toggle_sweep(); sui_draw_fault_buttons(0); }
++      else if (item == 3) {
++#ifdef __USE_SD_CARD__
++        sui_save_snp(FMT_S1P_FILE);
++#endif
++        sui_draw_screen();
++      }
++      else { sui_coax_return = SUI_FAULT; sui_goto(SUI_COAX); }
++      break;
++    case SUI_COAX:
++      if (item >= 1 && item != 10 && item != 12) sui_set_dirty = true;   // a type was picked
++      if (item == 0 || item <= SUI_COAX_COUNT || item == 11) {
++        if (item >= 1 && item <= SUI_COAX_COUNT) sui_coax_sel = item - 1;
++        if (item == 11) sui_coax_sel = SUI_COAX_COUNT;
++        sui_settings_save_if_changed();          // one flash write when leaving, not per +/- tap
++        sui_goto(sui_coax_return);
++      }
++      else {
++        sui_set_dirty = true;
++        int v = sui_vf_custom + (item == 12 ? 1 : -1);
++        sui_vf_custom = v < 50 ? 50 : (v > 99 ? 99 : v);
++        int old = sui_coax_sel; sui_coax_sel = SUI_COAX_COUNT;
++        if (old < SUI_COAX_COUNT) sui_draw_coax_item(old + 1, false);
++        sui_draw_coax_item(11, false);
++      }
++      break;
++    case SUI_SETTINGS:
++      if (item == 0) sui_goto(SUI_HOME);
++      else if (item <= 3) sui_set_chip(item - 1);
++      else if (item == 4) { sui_coax_return = SUI_SETTINGS; sui_goto(SUI_COAX); }
++      else if (item == 7) { sui_theme ^= 1; sui_apply_theme(); sui_settings_write(); sui_draw_screen(); }
++#ifdef SUI_H
++      else {                         // stock tools: they draw their own screens, then come back here
++        if (item == 5) ui_touch_cal_exec();
++        else if (item == 6) ui_touch_draw_test();
++        else if (item == 8) ui_show_version();
++#ifdef __DFU_SOFTWARE_MODE__
++        else if (item == 9) ui_enter_dfu();
++#endif
++        ui_mode = UI_SIMPLE; set_area_size(0, 0);
++        sui_draw_screen();
++      }
++#else
++      else sui_set_start(item - 5);
++#endif
++      break;
++    default: // SUI_SAVE
++      if (item == 1) sui_after_cal();
++      else if (item == 2) {
++        sui_draw_save_controls(2);
++        sui_save_slot(sui_slot);
++        sui_after_cal();
++      }
++      else if (item == 3 || item == 4) {
++        sui_slot = (sui_slot + (item == 4 ? 1 : SAVEAREA_MAX - 1)) % SAVEAREA_MAX;
++        sui_draw_slot();
++      }
++      break;
++  }
++}
++
++//------------------------------------------------------------------------------
++// Hit testing and focus (one item list per screen)
++//------------------------------------------------------------------------------
++static int sui_item_count(void) {
++  switch (sui_screen) {
++    case SUI_HOME:  return TILE_COUNT;
++    case SUI_BANDS: return SUI_CUSTOM + (sui_for_cal ? 4 : 3);
++    case SUI_HF:    return 4 + SUI_HF_BANDS;
++    case SUI_SETTINGS: return SUI_SET_ITEMS;
++    case SUI_SLOTS: return SAVEAREA_MAX + 1;
++    case SUI_SLOT:  return 5;
++    case SUI_CONFIRM: return 3;
++    case SUI_WARN:  return 3;
++    case SUI_CAL:   return sui_can_skip() ? 4 : 3;
++    case SUI_RESULT: return 7;
++    case SUI_SMITH: return 6;
++    case SUI_COAX:  return SUI_COAX_COUNT + 4;
++    case SUI_CABLE: return 5;
++    case SUI_FAULT: return 5;
++    case SUI_IL:    return 5;
++    case SUI_RX:    return 6;
++    case SUI_CWARN: return 3;
++    default:        return 5;
++  }
++}
++
++static bool sui_item_enabled(int item) {
++  if (sui_screen == SUI_HOME) return home_tiles[item].w != 0;
++#ifndef SUI_HAS_SAVE       // no Save buttons without SD card support
++  if ((sui_screen == SUI_RESULT || sui_screen == SUI_SMITH || sui_screen == SUI_RX) && item == 5) return false;
++  if ((sui_screen == SUI_HF || sui_screen == SUI_CABLE || sui_screen == SUI_FAULT) && item == 3) return false;
++  if (sui_screen == SUI_IL && item == 4) return false;
++#endif
++  if (sui_screen == SUI_SAVE) return item != 0;
++  if (sui_screen == SUI_SLOT) return sui_slot_item_enabled(item);
++  return true;
++}
++
++static void sui_draw_item(int item, bool pressed) {
++  if (item < 0) return;
++  switch (sui_screen) {
++    case SUI_HOME: sui_draw_tile(item, pressed); break;
++    case SUI_BANDS:
++      if (item == 0) sui_draw_back(pressed, false);
++      else if (item == SUI_SAVED_ITEM) sui_draw_saved_button(pressed);
++      else if (item == SUI_HF_ITEM) sui_draw_hf_row(pressed);
++      else sui_draw_band(item - 1, pressed);
++      break;
++    case SUI_SLOTS:
++      if (item == 0) sui_draw_back(pressed, false); else sui_draw_slot_cell(item - 1, pressed);
++      break;
++    case SUI_HF:
++      if (item < 4) sui_draw_hf_buttons(pressed ? item + 1 : 0); else sui_draw_hf_cell(item - 4, pressed);
++      break;
++    case SUI_SETTINGS: sui_draw_set_item(item, pressed); break;
++    case SUI_SLOT:
++      if (item == 0) sui_draw_back(pressed, false); else sui_draw_slot_buttons(pressed ? item : 0);
++      break;
++    case SUI_CONFIRM:
++      if (item) sui_draw_confirm_buttons(pressed ? item : 0);
++      break;
++    case SUI_WARN:
++      if (item == 0) break;     // back = tap outside the box
++      sui_draw_warn_buttons(pressed ? item : 0);
++      break;
++    case SUI_CAL:
++      if (item == 0) sui_draw_back(pressed, true); else sui_draw_cal_buttons(pressed ? item : 0, NULL);
++      break;
++    case SUI_RESULT: if (item == 6) sui_draw_result_values(); else sui_draw_result_buttons(pressed ? item + 1 : 0, false); break;
++    case SUI_SMITH:  sui_draw_smith_buttons(pressed ? item + 1 : 0); break;
++    case SUI_CABLE:  sui_draw_cable_buttons(pressed ? item + 1 : 0); break;
++    case SUI_FAULT:  sui_draw_fault_buttons(pressed ? item + 1 : 0); break;
++    case SUI_IL:
++    case SUI_RX:     sui_draw_xy_buttons(pressed ? item + 1 : 0); break;
++    case SUI_COAX:   sui_draw_coax_item(item, pressed); break;
++    case SUI_CWARN:  if (item) sui_draw_cable_warn_buttons(pressed ? item : 0); break;
++    default:
++      sui_draw_save_controls(pressed ? item : 0);
++      break;
++  }
++}
++
++static int sui_item_at(int x, int y) {
++  switch (sui_screen) {
++    case SUI_HOME:
++      for (int t = 0; t < TILE_COUNT; t++) if (sui_hit(&home_tiles[t], x, y)) return t;
++      return -1;
++    case SUI_BANDS:
++      if (sui_hit(&sui_back_rect, x, y)) return 0;
++      if (sui_for_cal && sui_hit(&sui_saved_rect, x, y)) return SUI_SAVED_ITEM;
++      if (sui_hit(&sui_hf_rect, x, y)) return SUI_HF_ITEM;
++      for (int i = 0; i <= SUI_CUSTOM; i++) {
++        sui_rect_t r; sui_band_rect(i, &r);
++        if (sui_hit(&r, x, y)) return i + 1;
++      }
++      return -1;
++    case SUI_WARN:
++      if (sui_hit(&sui_warn_btn[0], x, y)) return 1;
++      if (sui_hit(&sui_warn_btn[1], x, y)) return 2;
++      return sui_hit(&sui_warn_box, x, y) ? -1 : 0;
++    case SUI_CAL: {
++      if (sui_hit(&sui_back_rect, x, y)) return 0;
++      if (sui_hit(&sui_cal_back, x, y)) return 1;
++      if (sui_can_skip() && sui_hit(&sui_cal_skip, x, y)) return 3;
++      sui_rect_t m; sui_cal_measure_rect(&m);
++      return sui_hit(&m, x, y) ? 2 : -1;
++    }
++    case SUI_RESULT:
++      for (int i = 0; i < 6; i++) if (sui_hit(&sui_res_btn[i], x, y)) return i;
++      if (sui_hit(&sui_tile[1], x, y)) return 6;
++      return -1;
++    case SUI_SMITH:
++      for (int i = 0; i < 6; i++) if (sui_hit(&sui_sm_btn[i], x, y)) return i;
++      return -1;
++    case SUI_CABLE:
++      for (int i = 0; i < 4; i++) if (sui_hit(&sui_cbl_btn[i], x, y)) return i;
++      return sui_hit(&sui_cbl_tile[2], x, y) ? 4 : -1;
++    case SUI_IL:
++      for (int i = 0; i < 5; i++) if (sui_hit(&sui_xy_btn[i], x, y)) return i;
++      return -1;
++    case SUI_RX:
++      for (int i = 0; i < 6; i++) if (sui_hit(&sui_rx_btn[i], x, y)) return i;
++      return -1;
++    case SUI_FAULT:
++      for (int i = 0; i < 4; i++) if (sui_hit(&sui_flt_btn[i], x, y)) return i;
++      return sui_hit(&sui_cbl_tile[2], x, y) ? 4 : -1;
++    case SUI_COAX:
++      if (sui_hit(&sui_back_rect, x, y)) return 0;
++      for (int i = 0; i < SUI_COAX_COUNT; i++) { sui_rect_t r; sui_coax_rect(i, &r); if (sui_hit(&r, x, y)) return i + 1; }
++      if (sui_hit(&sui_vf_minus, x, y)) return 10;
++      if (sui_hit(&sui_vf_custom_r, x, y)) return 11;
++      if (sui_hit(&sui_vf_plus, x, y)) return 12;
++      return -1;
++    case SUI_SETTINGS: return sui_set_item_at(x, y);
++    case SUI_HF:
++      for (int i = 0; i < 4; i++) if (sui_hit(&sui_hf_btn[i], x, y)) return i;
++      for (int k = 0; k < SUI_HF_BANDS; k++) { sui_rect_t r; sui_hf_cell_rect(k, &r); if (sui_hit(&r, x, y)) return k + 4; }
++      return -1;
++    case SUI_SLOTS:
++      if (sui_hit(&sui_back_rect, x, y)) return 0;
++      for (int i = 0; i < SAVEAREA_MAX; i++) { sui_rect_t r; sui_slot_rect(i, &r); if (sui_hit(&r, x, y)) return i + 1; }
++      return -1;
++    case SUI_SLOT:
++      if (sui_hit(&sui_back_rect, x, y)) return 0;
++      for (int i = 1; i <= 4; i++) if (sui_hit(&sui_slot_btn[i], x, y)) return i;
++      return -1;
++    case SUI_CONFIRM:
++      if (sui_hit(&sui_warn_btn[0], x, y)) return 1;
++      if (sui_hit(&sui_warn_btn[1], x, y)) return 2;
++      return sui_hit(&sui_warn_box, x, y) ? -1 : 0;
++    case SUI_CWARN:
++      if (sui_hit(&sui_warn_btn[0], x, y)) return 1;
++      if (sui_hit(&sui_warn_btn[1], x, y)) return 2;
++      return sui_hit(&sui_warn_box, x, y) ? -1 : 0;
++    default:
++      if (sui_hit(&sui_save_nosave, x, y)) return 1;
++      if (sui_hit(&sui_save_save, x, y))   return 2;
++      if (sui_hit(&sui_slot_down, x, y))   return 3;
++      if (sui_hit(&sui_slot_up, x, y))     return 4;
++      return -1;
++  }
++}
++
++static void ui_simple_touch(int touch_x, int touch_y) {
++  int item = sui_item_at(touch_x, touch_y);
++  if (item < 0 || !sui_item_enabled(item)) { touch_wait_release(); return; }
++  int old = sui_focus; sui_focus = -1;
++  sui_draw_item(old, false);
++  sui_draw_item(item, true);
++  touch_wait_release();
++  sui_draw_item(item, false);
++  sui_activate(item);
++}
++
++static void ui_simple_lever(uint16_t status) {
++  int count = sui_item_count();
++  if (status & EVT_BUTTON_SINGLE_CLICK) {
++    if (sui_focus >= 0) sui_activate(sui_focus);
++    return;
++  }
++  int old = sui_focus;
++  int dir = (status & EVT_DOWN) ? count - 1 : 1;
++  if (sui_focus < 0) sui_focus = (sui_screen == SUI_HOME) ? 0 : 1;   // start on first real item
++  else sui_focus = (sui_focus + dir) % count;
++  for (int n = 0; n < count && !sui_item_enabled(sui_focus); n++)    // skip disabled items
++    sui_focus = (sui_focus + dir) % count;
++  // Screens whose buttons are drawn as one group: redrawing the new focus item clears the old one
++  bool group = false;
++  switch (sui_screen) {
++    case SUI_RESULT: case SUI_SMITH: case SUI_CABLE: case SUI_FAULT: case SUI_IL: case SUI_RX: group = old >= 0; break;
++    case SUI_WARN: case SUI_CWARN: case SUI_CAL: case SUI_SAVE: case SUI_SLOT: case SUI_CONFIRM: group = old > 0 && sui_focus > 0; break;
++    case SUI_COAX: group = old >= 10 && sui_focus >= 10; break;
++    default: break;
++  }
++  if (group) { sui_draw_item(sui_focus, false); return; }
++  sui_draw_item(old, false);
++  sui_draw_item(sui_focus, false);
++}
++
++static void ui_mode_simple(void) {
++  if (ui_mode == UI_SIMPLE) return;
++  ui_mode = UI_SIMPLE;
++  set_area_size(0, 0);     // stop plot drawing; sweep keeps running
++  sui_goto(SUI_HOME);
++}
++
++// Power-on entry: load the NanoVNApe settings, then open the home screen unless
++// the start screen is set to Expert
++void ui_enter_simple(void) {
++  sui_settings_load();
++#ifdef __NO_EXPERT__
++  sui_start_expert = 0;                  // nothing else to start in on the H
++#endif
++  if (sui_start_expert) return;
++  ui_mode_simple();
++}
++
++static UI_FUNCTION_CALLBACK(menu_simple_cb) {
++  (void)data;
++  ui_mode_simple();
++}
++
++#endif // __SIMPLE_UI__
+diff --git a/ui.c b/ui.c
+index 497f3ea..917cd48 100644
+--- a/ui.c
++++ b/ui.c
+@@ -20,6 +20,12 @@
+  */
+ 
+ #include "nanovna.h"
++#ifdef __NO_EXPERT__
++// H build: the stock menus and plot-screen handlers stay in the source but are never
++// reached, so the linker drops them; don't warn about each one
++#pragma GCC diagnostic ignored "-Wunused-function"
++#pragma GCC diagnostic ignored "-Wunused-variable"
++#endif
+ #include "hal.h"
+ #include "chprintf.h"
+ #include <string.h>
+@@ -73,6 +79,9 @@ enum {
+ #ifdef __SD_FILE_BROWSER__
+   UI_BROWSER,
+ #endif
++#ifdef __SIMPLE_UI__
++  UI_SIMPLE,
++#endif
+ };
+ 
+ typedef struct {
+@@ -140,6 +149,9 @@ enum {
+ #ifdef __SD_CARD_DUMP_FIRMWARE__
+   KM_BIN_NAME,
+ #endif
++#endif
++#ifdef __SIMPLE_UI__
++  KM_SLOT_NAME,               // Simple mode: name for a saved calibration slot
+ #endif
+   KM_NONE
+ };
+@@ -237,6 +249,9 @@ typedef struct {
+ 
+ static void ui_mode_normal(void);
+ static void ui_mode_menu(void);
++#ifdef __NO_EXPERT__
++static void ui_mode_simple(void);
++#endif
+ static void ui_mode_keypad(int _keypad_mode);
+ 
+ static void menu_draw(uint32_t mask);
+@@ -2560,7 +2575,14 @@ const menuitem_t menu_config[] = {
+   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
+ };
+ 
++#ifdef __SIMPLE_UI__
++static UI_FUNCTION_CALLBACK(menu_simple_cb);
++static bool sui_keypad_done(int result);
++#endif
+ const menuitem_t menu_top[] = {
++#ifdef __SIMPLE_UI__
++  { MT_CALLBACK,0, "NANOVNAPE", menu_simple_cb },
++#endif
+   { MT_SUBMENU, 0, "DISPLAY",   menu_display },
+   { MT_SUBMENU, 0, "MARKER",    menu_marker },
+   { MT_SUBMENU, 0, "STIMULUS",  menu_stimulus },
+@@ -2748,6 +2770,9 @@ static void erase_menu_buttons(void) {
+ 
+ //  Menu mode processing
+ static void ui_mode_menu(void) {
++#ifdef __NO_EXPERT__
++  ui_mode_simple(); return;
++#endif
+   if (ui_mode == UI_MENU)
+     return;
+ 
+@@ -2810,11 +2835,50 @@ static void ui_menu_touch(int touch_x, int touch_y) {
+ //=====================================================================================================
+ enum {NUM_KEYBOARD, TXT_KEYBOARD};
+ 
++#if defined(__SIMPLE_UI__) && LCD_WIDTH == 480
++// NanoVNApe large keypads (H4): entry box at the top, big keys below, colours from
++// Settings > Theme. Used everywhere the keypads appear, in Expert and NanoVNApe.
++#define SUI_BIGKEYS
++#define KB_ENTRY_H   80                       // entry box height (label + value)
++#define KB_KEY_H     ((LCD_HEIGHT - KB_ENTRY_H) / 4)
++static uint8_t sui_theme;                     // 0 dark, 1 light (defined in simple_ui.c)
++enum {KB_LINE, KB_KEY, KB_ALT, KB_TXT, KB_SEL, KB_SELTXT, KB_ENTRY, KB_ENTRYTXT, KB_LABEL, KB_COUNT};
++static const pixel_t kb_pal[2][KB_COUNT] = {
++  { RGB565(  0,  0,  0), RGB565( 28, 32, 40), RGB565( 48, 56, 70), RGB565(255,255,255), RGB565(245,165, 36),
++    RGB565(  0,  0,  0), RGB565(  0,  0,  0), RGB565(255,255,255), RGB565(245,165, 36) },   // dark
++  { RGB565(  0,  0,  0), RGB565(240,240,240), RGB565(212,218,226), RGB565(  0,  0,  0), RGB565(  0,  0,  0),
++    RGB565(255,255,255), RGB565(255,255,255), RGB565(  0,  0,  0), RGB565( 55, 65, 81) } }; // light
++static void kb_colors(int fg, int bg) {
++  const pixel_t *pal = kb_pal[sui_theme ? 1 : 0];
++  foreground_color = pal[fg]; background_color = pal[bg];
++}
++// Number font glyph at double size, through the drawing buffer (so the remote screen gets it too)
++static void kb_numglyph2(uint8_t ch, int x, int y) {
++  const uint8_t *b = NUM_FONT_GET_DATA(ch);
++  pixel_t *buf = spi_buffer;
++  for (int r = 0; r < NUM_FONT_GET_HEIGHT; r++, b += 2) {
++    for (int k = 0; k < 2; k++) {
++      uint16_t m = (b[0] << 8) | b[1];
++      for (int c = 0; c < NUM_FONT_GET_WIDTH; c++, m <<= 1) {
++        pixel_t px = (m & 0x8000) ? foreground_color : background_color;
++        *buf++ = px; *buf++ = px;
++      }
++    }
++  }
++  lcd_bulk(x, y, NUM_FONT_GET_WIDTH * 2, NUM_FONT_GET_HEIGHT * 2);
++}
++static int kb_strw(const char *s, int n) { int w = 0; while (*s) w += FONT_GET_WIDTH((uint8_t)*s++) * n; return w; }
++static const keypad_pos_t key_pos[] = {
++  [NUM_KEYBOARD] = {0, KB_ENTRY_H, LCD_WIDTH / 4,  KB_KEY_H},
++  [TXT_KEYBOARD] = {0, KB_ENTRY_H, LCD_WIDTH / 10, KB_KEY_H}
++};
++#else
+ // Keyboard size and position data
+ static const keypad_pos_t key_pos[] = {
+   [NUM_KEYBOARD] = {KP_X_OFFSET, KP_Y_OFFSET, KP_WIDTH, KP_HEIGHT},
+   [TXT_KEYBOARD] = {KPF_X_OFFSET, KPF_Y_OFFSET, KPF_WIDTH, KPF_HEIGHT}
+ };
++#endif
+ 
+ static const keypads_t keypads_freq[] = {
+   { 16, NUM_KEYBOARD },     // 16 buttons NUM keyboard (4x4 size)
+@@ -3188,6 +3252,15 @@ UI_KEYBOARD_CALLBACK(input_filename) {
+ }
+ #endif
+ 
++#ifdef __SIMPLE_UI__
++static void sui_set_slot_name(const char *name);
++UI_KEYBOARD_CALLBACK(input_slotname) {
++  (void)data;
++  if (b) return;
++  sui_set_slot_name(kp_buf);
++}
++#endif
++
+ const keypads_list keypads_mode_tbl[KM_NONE] = {
+ //                      key format     data for cb    text at bottom        callback function
+ [KM_START]           = {KEYPAD_FREQ,   ST_START,      "START",              input_freq     }, // start
+@@ -3239,6 +3312,9 @@ const keypads_list keypads_mode_tbl[KM_NONE] = {
+ [KM_BIN_NAME]        = {KEYPAD_TEXT,   FMT_BIN_FILE,  "BIN",                input_filename }, // bin filename
+ #endif
+ #endif
++#ifdef __SIMPLE_UI__
++[KM_SLOT_NAME]       = {KEYPAD_TEXT,   0,             "NAME",               input_slotname }, // slot name
++#endif
+ };
+ 
+ // Keyboard callback function for UI button
+@@ -3247,6 +3323,38 @@ void ui_keyboard_cb(uint16_t data, button_t *b) {
+   if (cb) cb(keypads_mode_tbl[data].data, b);
+ }
+ 
++#ifdef SUI_BIGKEYS
++static void keypad_draw_button(int id) {
++  if (id < 0) return;
++  const keypad_pos_t *p = &key_pos[keypads->type];
++  int x = p->x_offs + (keypads->buttons[id].pos>> 4) * p->width;
++  int y = p->y_offs + (keypads->buttons[id].pos&0xF) * p->height;
++  int w = p->width, h = p->height;
++  uint8_t ch = keypads->buttons[id].c;
++  bool num = keypads->type == NUM_KEYBOARD;
++  bool alt = num ? (ch == KP_BS || (ch >= KP_k && ch != KP_EMPTY)) : (ch == S_LARROW[0] || ch == S_ENTER[0]);
++  bool sel = id == selection;
++  // 2 px dark edge on every key: 4 px dividers between keys
++  kb_colors(KB_LINE, KB_LINE);
++  lcd_fill(x, y, w, 2); lcd_fill(x, y + h - 2, w, 2);
++  lcd_fill(x, y + 2, 2, h - 4); lcd_fill(x + w - 2, y + 2, 2, h - 4);
++  if (ch == KP_EMPTY) {                       // unused key: no face, so it doesn't look tappable
++    kb_colors(KB_ENTRY, KB_ENTRY);
++    lcd_fill(x + 2, y + 2, w - 4, h - 4);
++    return;
++  }
++  kb_colors(sel ? KB_SELTXT : KB_TXT, sel ? KB_SEL : (alt ? KB_ALT : KB_KEY));
++  lcd_fill(x + 2, y + 2, w - 4, h - 4);
++  if (num) {
++    const char *unit = NULL;
++    if (keypads == keypads_freq)              // spell out the frequency units
++      unit = ch == KP_G ? "GHz" : ch == KP_M ? "MHz" : ch == KP_k ? "kHz" : ch == KP_X1 ? "Hz" : NULL;
++    if (unit) lcd_drawstring_size(unit, x + (w - kb_strw(unit, 3)) / 2, y + (h - FONT_GET_HEIGHT * 3) / 2, 3);
++    else      kb_numglyph2(ch, x + (w - NUM_FONT_GET_WIDTH * 2) / 2, y + (h - NUM_FONT_GET_HEIGHT * 2) / 2);
++  } else
++    lcd_drawchar_size(ch, x + (w - FONT_GET_WIDTH(ch) * 3) / 2, y + (h - FONT_GET_HEIGHT * 3) / 2, 3);
++}
++#else
+ static void keypad_draw_button(int id) {
+   if (id < 0) return;
+   button_t button;
+@@ -3288,6 +3396,8 @@ static void keypad_draw_button(int id) {
+   }
+ }
+ 
++#endif
++
+ static void draw_keypad(void) {
+   for(int i = 0; i < keypads->size; i++)
+     keypad_draw_button(i);
+@@ -3295,6 +3405,18 @@ static void draw_keypad(void) {
+ 
+ static int period_pos(void) {int j; for (j = 0; kp_buf[j] && kp_buf[j] != '.'; j++); return j;}
+ 
++#ifdef SUI_BIGKEYS
++static void draw_numeric_area_frame(void) {
++  kb_colors(KB_LABEL, KB_ENTRY);
++  lcd_fill(0, 0, LCD_WIDTH, KB_ENTRY_H - 2);
++  char label[24]; const char *s = keypads_mode_tbl[keypad_mode].name; int i;
++  for (i = 0; s[i] && i < (int)sizeof label - 1; i++) label[i] = s[i] == '\n' ? ' ' : s[i];  // one line
++  label[i] = 0;
++  lcd_drawstring_size(label, 10, 6, 2);
++  kb_colors(KB_LINE, KB_LINE);
++  lcd_fill(0, KB_ENTRY_H - 2, LCD_WIDTH, 2);
++}
++#else
+ static void draw_numeric_area_frame(void) {
+   lcd_set_colors(LCD_INPUT_TEXT_COLOR, LCD_INPUT_BG_COLOR);
+   lcd_fill(0, LCD_HEIGHT-NUM_INPUT_HEIGHT, LCD_WIDTH, NUM_INPUT_HEIGHT);
+@@ -3303,9 +3425,17 @@ static void draw_numeric_area_frame(void) {
+   lcd_drawstring(10, LCD_HEIGHT-(FONT_STR_HEIGHT * lines + NUM_INPUT_HEIGHT)/2, label);
+ }
+ 
++#endif
++
+ static void draw_numeric_input(const char *buf) {
+-  uint16_t x = 14 + FONT_STR_WIDTH(12), space;
++#ifdef SUI_BIGKEYS
++  // value at double size under the label: 12 characters with grouping gaps fit the width
++  uint16_t x = 4, space, gap = 4, group = 12, cw = NUM_FONT_GET_WIDTH * 2, chh = NUM_FONT_GET_HEIGHT * 2;
++  uint16_t y = KB_ENTRY_H - 2 - 4 - chh;
++#else
++  uint16_t x = 14 + FONT_STR_WIDTH(12), space, gap = 2, group = 10, cw = NUM_FONT_GET_WIDTH, chh = NUM_FONT_GET_HEIGHT;
+   uint16_t y = LCD_HEIGHT-(NUM_FONT_GET_HEIGHT+NUM_INPUT_HEIGHT)/2;
++#endif
+   uint32_t xsim;
+ #ifdef __USE_RTC__
+   if ((1<<keypad_mode)&((1<<KM_RTC_DATE)|(1<<KM_RTC_TIME)))
+@@ -3313,7 +3443,11 @@ static void draw_numeric_input(const char *buf) {
+   else
+ #endif
+     xsim = (0b00100100100100100 >>(2-(period_pos()%3)))&(~1);
++#ifdef SUI_BIGKEYS
++  kb_colors(KB_ENTRYTXT, KB_ENTRY);
++#else
+   lcd_set_colors(LCD_INPUT_TEXT_COLOR, LCD_INPUT_BG_COLOR);
++#endif
+   while(*buf) {
+     int c = *buf++;
+          if (c == '.') {c = KP_PERIOD;xsim<<=4;}
+@@ -3321,17 +3455,40 @@ static void draw_numeric_input(const char *buf) {
+     else if (c >= '0' && c <= '9') c-= '0';
+     else continue;
+     // Add space before char
+-    space = 2 + 10 * (xsim & 1);
++    space = gap + group * (xsim & 1);
+     xsim>>= 1;
+-    lcd_fill(x, y, space, NUM_FONT_GET_HEIGHT);
++    lcd_fill(x, y, space, chh);
+     x+= space;
++#ifdef SUI_BIGKEYS
++    kb_numglyph2(c, x, y);
++#else
+     lcd_drawfont(c, x, y);
+-    x+= NUM_FONT_GET_WIDTH;
++#endif
++    x+= cw;
+   }
+-  lcd_fill(x, y, NUM_FONT_GET_WIDTH+2+10, NUM_FONT_GET_HEIGHT);
++#ifdef SUI_BIGKEYS
++  if (x < LCD_WIDTH) lcd_fill(x, y, LCD_WIDTH - x, chh);   // clear what a longer value left behind
++#else
++  lcd_fill(x, y, cw+gap+group, chh);
++#endif
+ }
+ 
+ static void draw_text_input(const char *buf) {
++#ifdef SUI_BIGKEYS
++  // triple size; a long name drops to double size, then shows its end. Cursor after the text.
++  static uint8_t last_n;
++  int len = strlen(buf), n = (len + 1) * FONT_WIDTH * 3 <= LCD_WIDTH - 20 ? 3 : 2;
++  int maxc = (LCD_WIDTH - 20) / (FONT_WIDTH * n) - 1;
++  if (len > maxc) buf += len - maxc;
++  int top = 30, y = KB_ENTRY_H - 2 - 6 - FONT_GET_HEIGHT * n;
++  kb_colors(KB_ENTRYTXT, KB_ENTRY);
++  if (n != last_n) lcd_fill(0, top, LCD_WIDTH, KB_ENTRY_H - 2 - top);
++  last_n = n;
++  int x = lcd_drawstring_size(buf, 10, y, n);
++  lcd_fill(x, y, LCD_WIDTH - x, FONT_GET_HEIGHT * n);
++  kb_colors(KB_ENTRY, KB_ENTRYTXT);
++  lcd_fill(x + 2, y + FONT_GET_HEIGHT * n - n - 1, FONT_WIDTH * n, n + 1);   // cursor
++#else
+   lcd_set_colors(LCD_INPUT_TEXT_COLOR, LCD_INPUT_BG_COLOR);
+ #if 0
+   uint16_t x = 14 + FONT_STR_WIDTH(5);
+@@ -3345,6 +3502,7 @@ static void draw_text_input(const char *buf) {
+   x = lcd_drawstring_size(buf, x, y, n);
+   lcd_fill(x, y, FONT_WIDTH * n, FONT_GET_HEIGHT * n);
+ #endif
++#endif
+ }
+ 
+ //=====================================================================================================
+@@ -3423,6 +3581,9 @@ static void ui_mode_keypad(int mode) {
+ //  menu_draw(-1);
+   draw_keypad();
+   draw_numeric_area_frame();
++#ifdef SUI_BIGKEYS
++  if (keypads->type == TXT_KEYBOARD) draw_text_input(kp_buf);   // show the cursor
++#endif
+ }
+ 
+ static void keypad_click(int key) {
+@@ -3431,6 +3592,9 @@ static void keypad_click(int key) {
+   int result = keypads->type == NUM_KEYBOARD ? num_keypad_click(c, index) : txt_keypad_click(c, index);
+   if (result == K_DONE) ui_keyboard_cb(keypad_mode, NULL); // apply input done
+   // Exit loop on done or cancel
++#ifdef __SIMPLE_UI__
++  if (result != K_CONTINUE && sui_keypad_done(result)) return;   // custom range entry from Simple mode
++#endif
+   if (result != K_CONTINUE)
+     ui_mode_normal();
+ }
+@@ -3482,6 +3646,9 @@ static void ui_keypad_lever(uint16_t status) {
+ //                                 Normal plot functions
+ //=====================================================================================================
+ static void ui_mode_normal(void) {
++#ifdef __NO_EXPERT__
++  ui_mode_simple(); return;          // no stock screens on this build
++#endif
+   if (ui_mode == UI_NORMAL)
+     return;
+ 
+@@ -3491,6 +3658,10 @@ static void ui_mode_normal(void) {
+ #ifdef __SD_FILE_BROWSER__
+   if (ui_mode == UI_KEYPAD || ui_mode == UI_BROWSER)
+     request_to_redraw(REDRAW_ALL);
++#ifdef __SIMPLE_UI__
++  if (ui_mode == UI_SIMPLE)
++    request_to_redraw(REDRAW_ALL);
++#endif
+ #else
+   if (ui_mode == UI_KEYPAD)
+     request_to_redraw(REDRAW_ALL);
+@@ -3701,16 +3872,27 @@ static void ui_normal_touch(int touch_x, int touch_y) {
+ }
+ //================================== end normal plot input ============================================
+ 
++// Simple mode screens (needs the static menu and mode functions above)
++#include "simple_ui.c"
++
+ static const struct {
+   void (*button)(uint16_t status);
+   void (*touch)(int touch_x, int touch_y);
+ } ui_handler[] = {
++#ifdef __NO_EXPERT__
++  [UI_NORMAL ] = {ui_simple_lever , ui_simple_touch},
++  [UI_MENU   ] = {ui_simple_lever , ui_simple_touch},
++#else
+   [UI_NORMAL ] = {ui_normal_lever , ui_normal_touch},
+   [UI_MENU   ] = {ui_menu_lever   , ui_menu_touch},
++#endif
+   [UI_KEYPAD ] = {ui_keypad_lever , ui_keypad_touch},
+ #ifdef __SD_FILE_BROWSER__
+   [UI_BROWSER] = {ui_browser_lever, ui_browser_touch},
+ #endif
++#ifdef __SIMPLE_UI__
++  [UI_SIMPLE ] = {ui_simple_lever , ui_simple_touch},
++#endif
+ };
+ 
+ static void ui_process_lever(void) {
